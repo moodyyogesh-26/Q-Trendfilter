@@ -245,7 +245,11 @@ def fetch_ltp(
 # OHLCV CANDLE FETCHING & RESAMPLING (Volume Preserved for OBV!)
 # =====================================================================
 def resample_ohlcv(df: pd.DataFrame, target_tf: str) -> pd.DataFrame:
-    """Resample IST OHLCV candles aligned to 09:15 IST session open, summing volume."""
+    """Resample IST OHLCV candles aligned to 09:15 IST session open, summing volume.
+
+    Filters out NSE pre-market (<09:15) and post-close auction (>=15:30) bars for
+    intraday timeframes so RSI, ATR/Supertrend, OBV, RS, and BO match TradingView.
+    """
     cols = ["timestamp", "open", "high", "low", "close", "volume"]
     if df is None or df.empty:
         return pd.DataFrame(columns=cols)
@@ -268,8 +272,14 @@ def resample_ohlcv(df: pd.DataFrame, target_tf: str) -> pd.DataFrame:
         }).dropna(subset=["open", "high", "low", "close"])
         return res.reset_index()[cols]
 
+    # Restrict intraday bars strictly to regular NSE session (09:15:00 - 15:29:59 IST)
+    hhmm = out.index.hour * 100 + out.index.minute
+    out = out[(hhmm >= 915) & (hhmm <= 1529)]
+    if out.empty:
+        return pd.DataFrame(columns=cols)
+
     tf_min = int(target_tf)
-    if tf_min in (1, 30):
+    if tf_min == 1:
         return out.reset_index()[cols]
 
     parts = []
@@ -298,12 +308,8 @@ def _qtrend_lookback_days(scan_tf: str, bo_mode: str = "PD", max_back_days: int 
     if scan_tf in ("30", "60"):
         base = 75 if bo_mode == "PM" else 55
         return base + extra_back
-    # 5m / 15m intraday (24 calendar days covers ~17 trading days -> ~1,275 5m / ~425 15m bars)
-    if bo_mode == "PM":
-        return max(48, 24 + extra_back)
-    if bo_mode == "PW":
-        return max(24, 18 + extra_back)
-    return max(20, 14 + extra_back)
+    # 5m / 15m intraday: Upstox allows up to ~30 calendar days of 1minute history (~20 trading days)
+    return min(29, max(25, 20 + extra_back))
 
 
 def _upstox_fetch_range(
@@ -365,38 +371,35 @@ def fetch_candles_upstox(
 
     if scan_tf == "D":
         df = _upstox_fetch_range(client, encoded_key, "day", from_date, to_date, headers, include_intraday=False)
+        # Upstox /historical-candle/day omits today's forming bar during market hours;
+        # aggregate today's 30minute intraday candles into today's daily bar if missing.
+        try:
+            intra_url = f"https://api.upstox.com/v2/historical-candle/intraday/{encoded_key}/30minute"
+            res_i = client.get(intra_url, headers=headers, timeout=10)
+            if res_i.status_code == 200:
+                i_rows = res_i.json().get("data", {}).get("candles", [])
+                if i_rows:
+                    raw_cols = ["timestamp", "open", "high", "low", "close", "volume", "oi"][: len(i_rows[0])]
+                    df_i = pd.DataFrame(i_rows, columns=raw_cols)
+                    if "volume" not in df_i.columns:
+                        df_i["volume"] = 0.0
+                    df_i = df_i[["timestamp", "open", "high", "low", "close", "volume"]]
+                    df_i_clean = resample_ohlcv(df_i, "30")
+                    if not df_i_clean.empty:
+                        df_i_day = resample_ohlcv(df_i_clean, "D")
+                        df = pd.concat([df, df_i_day], ignore_index=True) if not df.empty else df_i_day
+        except Exception:
+            pass
         return resample_ohlcv(df, scan_tf)
 
     if scan_tf in ("30", "60"):
         df = _upstox_fetch_range(client, encoded_key, "30minute", from_date, to_date, headers, include_intraday=True)
         return resample_ohlcv(df, scan_tf)
 
-    # scan_tf in ("5", "15"): Upstox 1minute endpoint is capped at ~25-30 days
-    if lookback_days <= 24:
-        df = _upstox_fetch_range(client, encoded_key, "1minute", from_date, to_date, headers, include_intraday=True)
-        return resample_ohlcv(df, scan_tf)
-
-    split_dt = now_ist - timedelta(days=24)
-    prior_to = (split_dt - timedelta(days=1)).strftime("%Y-%m-%d")
-    recent_from = split_dt.strftime("%Y-%m-%d")
-
-    df_prior = _upstox_fetch_range(client, encoded_key, "30minute", from_date, prior_to, headers, include_intraday=False)
-    df_recent = _upstox_fetch_range(client, encoded_key, "1minute", recent_from, to_date, headers, include_intraday=True)
-
-    parts = []
-    if not df_prior.empty:
-        parts.append(resample_ohlcv(df_prior, "30"))
-    if not df_recent.empty:
-        df_r = resample_ohlcv(df_recent, scan_tf)
-        if parts and not df_r.empty:
-            cutoff = df_r["timestamp"].min()
-            parts[0] = parts[0][parts[0]["timestamp"] < cutoff]
-        parts.append(df_r)
-
-    if not parts:
-        return pd.DataFrame()
-    combined = pd.concat(parts, ignore_index=True)
-    return combined.sort_values("timestamp").drop_duplicates(subset=["timestamp"], keep="last").reset_index(drop=True)
+    # scan_tf in ("5", "15"): keep pure 1minute-derived bars (up to 29 calendar days) so
+    # RSI(21), Supertrend(10), OBV, and RS are never distorted by mixing 30m bars into 5m/15m.
+    df = _upstox_fetch_range(client, encoded_key, "1minute", from_date, to_date, headers, include_intraday=True)
+    return resample_ohlcv(df, scan_tf)
 
 
 def fetch_candles_definedge(

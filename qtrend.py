@@ -487,11 +487,26 @@ def analyze_symbol_from_candles(
 
     n = len(df)
     ts_list = [t.to_pydatetime() for t in df["timestamp"]]
-    o_arr = df["open"].to_numpy(dtype=float)
-    h_arr = df["high"].to_numpy(dtype=float)
-    l_arr = df["low"].to_numpy(dtype=float)
-    c_arr = df["close"].to_numpy(dtype=float)
-    v_arr = df["volume"].to_numpy(dtype=float)
+    o_arr = df["open"].to_numpy(dtype=float).copy()
+    h_arr = df["high"].to_numpy(dtype=float).copy()
+    l_arr = df["low"].to_numpy(dtype=float).copy()
+    c_arr = df["close"].to_numpy(dtype=float).copy()
+    v_arr = df["volume"].to_numpy(dtype=float).copy()
+
+    now_ist = datetime.now(IST)
+    now_ms = int(now_ist.timestamp() * 1000)
+    is_live_session = bool(live_ltp is not None and live_ltp > 0 and _is_market_hours_ist(now_ist))
+
+    # Apply live LTP to the current forming bar BEFORE computing ST/RSI/OBV/RS/BO
+    # so every indicator stays synced with TradingView's live candle.
+    # (Never mutates prior-day array slots used when Back Days > 0.)
+    if is_live_session:
+        lp = float(live_ltp)
+        c_arr[-1] = lp
+        if lp > h_arr[-1]:
+            h_arr[-1] = lp
+        if lp < l_arr[-1]:
+            l_arr[-1] = lp
 
     # Core indicators
     _, st1_dir = compute_supertrend(h_arr, l_arr, c_arr, ST_MULT_FAST, ST_LEN)
@@ -615,7 +630,7 @@ def analyze_symbol_from_candles(
         rs_s = float(rs_sma_arr[i]) if not np.isnan(rs_sma_arr[i]) else np.nan
 
         bull_obv = (obv_val > obv_s) if (has_vol and not np.isnan(obv_s)) else (True if not has_vol else False)
-        obv_flag = 1.0 if (not np.isnan(obv_s) and obv_val > obv_s) else -1.0
+        obv_flag = (1.0 if obv_val > obv_s else -1.0) if (has_vol and not np.isnan(obv_s)) else 0.0
         bull_rs = (rs_val > rs_s) if (has_bench and not np.isnan(rs_s)) else False
         bear_rs = (rs_val < rs_s) if (has_bench and not np.isnan(rs_s)) else False
 
@@ -678,26 +693,11 @@ def analyze_symbol_from_candles(
     ret_bo_ms = day_bo_time[0]
     ret_bo_dir = day_bo_dir[0]
 
-    # Live LTP overlay only when viewing today (back_days == 0)
-    now_ist = datetime.now(IST)
-    now_ms = int(now_ist.timestamp() * 1000)
-    is_live_session = bool(live_ltp is not None and live_ltp > 0 and _is_market_hours_ist(now_ist))
-
+    # Live LTP overlay when viewing today (for cases outside market hours where LTP differs from stale candle)
     if safe_bd == 0 and live_ltp is not None and live_ltp > 0:
         ret_close = float(live_ltp)
         if not np.isnan(prev_day_close) and prev_day_close != 0:
             ret_pct = (ret_close - prev_day_close) / prev_day_close * 100.0
-
-    # Live BO breakout check during market hours
-    if is_live_session and safe_bd == 0 and not np.isnan(pd_h) and not np.isnan(pd_l):
-        last_open = float(o_arr[-1])
-        live_c_size_pct = (abs(ret_close - last_open) / last_open) * 100.0 if last_open != 0 else 0.0
-        if ret_close > pd_h and prev_close <= pd_h and live_c_size_pct >= bo_candle_size:
-            ret_bo_ms = now_ms
-            ret_bo_dir = 1
-        elif ret_close < pd_l and prev_close >= pd_l and live_c_size_pct >= bo_candle_size:
-            ret_bo_ms = now_ms
-            ret_bo_dir = -1
 
     ref_date_key = day_keys[0] if day_keys else (now_ist.year, now_ist.month, now_ist.day)
     tzero_date_key = day_keys[safe_bd] if safe_bd < len(day_keys) else ref_date_key
