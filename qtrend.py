@@ -1,0 +1,813 @@
+"""Quad Trend (Q-Trend Scanner v2.0) calculation engine ported from Pine Script v6."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+import pandas as pd
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+# Core indicator parameters matching Q-Trend.txt
+ST_LEN = 10
+ST_MULT_FAST = 1.0
+ST_MULT_SLOW = 3.0
+RSI_LEN = 21
+RSI_LEVEL = 50.0
+OBV_SMA_LEN = 50
+RS_SMA_LEN = 50
+
+SCAN_TF_OPTIONS = ["5", "15", "30", "60", "D"]
+HTF_OPTIONS = ["15", "30", "60", "D"]
+PERIOD_OPTIONS = ["PD", "PW", "PM"]
+SORT_OPTIONS = [
+    "Percentage",
+    "Alphabetical",
+    "Price",
+    "RSI",
+    "OBV",
+    "T-Zero",
+    "DX-Trend",
+    "BO",
+]
+
+# All 15 stock groups from Q-Trend.txt (typos cleaned: BAJAJ-AUTO, PERSISTENT, PSE deduped)
+STOCK_GROUPS: Dict[str, List[str]] = {
+    "High Alpha 1": [
+        "ABB", "ADANIENT", "ADANIPORTS", "ALKEM", "ANGELONE", "AUROPHARMA",
+        "BAJAJFINSV", "BHARTIARTL", "BOSCHLTD", "BSE", "CAMS", "COFORGE",
+        "DMART", "HAL", "HDFCAMC", "INDIGO", "M&M", "MANKIND", "MPHASIS", "NAUKRI",
+    ],
+    "High Alpha 2": [
+        "OFSS", "PAYTM", "POLICYBZR", "POLYCAB", "SIEMENS", "TATAELXSI",
+        "TIINDIA", "TRENT", "ASTRAL", "BAJAJ-AUTO", "BDL", "DIXON",
+        "EICHERMOT", "HEROMOTOCO", "KEI", "MAZDOCK", "MCX", "MUTHOOTFIN",
+        "SUNPHARMA", "TVSMOTOR",
+    ],
+    "Banks": [
+        "ICICIBANK", "AXISBANK", "SBIN", "HDFCBANK", "AUBANK", "INDUSINDBK",
+        "INDIANB", "KOTAKBANK", "RBLBANK", "FEDERALBNK", "BANKBARODA",
+        "UNIONBANK", "CANBK", "PNB", "IDFCFIRSTB", "BANKINDIA", "BANDHANBNK",
+    ],
+    "IT": [
+        "COFORGE", "TECHM", "HCLTECH", "INFY", "WIPRO", "OFSS", "PERSISTENT",
+        "LTM", "MPHASIS", "TCS", "POLICYBZR", "CAMS", "KPITTECH",
+    ],
+    "Auto": [
+        "BOSCHLTD", "MARUTI", "BAJAJ-AUTO", "EICHERMOT", "HEROMOTOCO",
+        "TVSMOTOR", "TIINDIA", "M&M", "BHARATFORG", "UNOMINDA", "SONACOMS",
+        "EXIDEIND", "TMPV", "ASHOKLEY", "MOTHERSON", "FORCEMOT", "HYUNDAI",
+    ],
+    "Healthcare": [
+        "APOLLOHOSP", "DIVISLAB", "ALKEM", "MANKIND", "LUPIN", "GLENMARK",
+        "SUNPHARMA", "AUROPHARMA", "LAURUSLABS", "CIPLA", "DRREDDY",
+        "ZYDUSLIFE", "TORNTPHARM", "MAXHEALTH", "FORTIS", "BIOCON",
+    ],
+    "Finance": [
+        "CHOLAFIN", "BAJAJFINSV", "BAJFINANCE", "SBILIFE", "HDFCLIFE",
+        "LICHSGFIN", "PFC", "SHRIRAMFIN", "BSE", "MUTHOOTFIN", "ICICIGI",
+        "MFSL", "SBICARD", "RECLTD", "MCX", "NUVAMA", "CDSL", "LTF",
+        "JIOFIN", "ABCAPITAL", "MANAPPURAM", "360ONE",
+    ],
+    "Realty": [
+        "PHOENIXLTD", "GODREJPROP", "OBEROIRLTY", "LODHA", "PRESTIGE", "DLF",
+    ],
+    "Metal": [
+        "APLAPOLLO", "JSWSTEEL", "JINDALSTEL", "HINDALCO", "VEDL",
+        "ADANIENT", "HINDZINC", "NATIONALUM", "TATASTEEL", "SAIL",
+    ],
+    "Energy": [
+        "POWERINDIA", "ABB", "GVT&D", "SIEMENS", "ADANIENSOL", "RELIANCE",
+        "CGPOWER", "JSWENERGY", "COALINDIA", "BHEL", "ADANIGREEN", "OIL",
+        "HINDPETRO", "TATAPOWER", "NTPC", "BPCL", "PETRONET", "ONGC",
+        "ADANIPOWER", "GAIL", "SOLARINDS", "WAAREEENER",
+    ],
+    "PSE": [
+        "BEL", "COALINDIA", "COCHINSHIP", "NBCC", "NHPC", "NTPC", "OIL",
+        "ONGC", "POWERGRID", "HAL", "CONCOR", "BHEL", "IRFC", "RVNL",
+        "IOC", "BDL", "IREDA",
+    ],
+    "FMCG": [
+        "BRITANNIA", "COLPAL", "DABUR", "GODREJCP", "HINDUNILVR", "ITC",
+        "MARICO", "NESTLEIND", "TATACONSUM", "UNITDSPR", "VBL", "RADICO",
+        "PATANJALI",
+    ],
+    "Service": [
+        "DMART", "BHARTIARTL", "ADANIPORTS", "NAUKRI", "INDIGO", "INDHOTEL",
+        "ETERNAL", "SWIGGY",
+    ],
+    "Infra": [
+        "GRASIM", "MAZDOCK", "DALBHARAT", "UPL", "ULTRACEMCO", "SHREECEM",
+        "PIIND", "AMBUJACEM", "LT", "CUMMINSIND", "ADANIPORTS", "INDUSTOWER",
+        "POLYCAB",
+    ],
+    "Consumer Durables": [
+        "DIXON", "AMBER", "TITAN", "HAVELLS", "VOLTAS", "BLUESTARCO",
+        "PGEL", "KALYANKJIL", "CROMPTON", "PAGEIND", "KEI", "KAYNES",
+        "SUPREMEIND", "TRENT", "ASIANPAINT", "ASTRAL", "PIDILITIND", "SRF",
+    ],
+}
+
+# All 13 NSE Sector Indices from Q-Trend.txt + alias mappings for Upstox NSE.json
+SECTOR_INDICES: List[Dict[str, Any]] = [
+    {"display": "BANKNIFTY", "aliases": ["BANKNIFTY", "NIFTY BANK"]},
+    {"display": "CNXIT", "aliases": ["NIFTY IT", "CNXIT"]},
+    {"display": "CNXAUTO", "aliases": ["NIFTY AUTO", "CNXAUTO"]},
+    {"display": "NIFTY_HEALTHCARE", "aliases": ["NIFTY HEALTHCARE", "NIFTY HEALTHCARE INDEX"]},
+    {"display": "CNXFINANCE", "aliases": ["FINNIFTY", "NIFTY FIN SERVICE", "CNXFINANCE"]},
+    {"display": "CNXREALTY", "aliases": ["NIFTY REALTY", "CNXREALTY"]},
+    {"display": "CNXMETAL", "aliases": ["NIFTY METAL", "CNXMETAL"]},
+    {"display": "CNXENERGY", "aliases": ["NIFTY ENERGY", "CNXENERGY"]},
+    {"display": "CNXINFRA", "aliases": ["NIFTY INFRA", "CNXINFRA"]},
+    {"display": "CNXSERVICE", "aliases": ["NIFTY SERV SECTOR", "CNXSERVICE"]},
+    {"display": "NIFTY_CONSR_DURBL", "aliases": ["NIFTY CONSR DURBL", "NIFTY CONSR DURABLES"]},
+    {"display": "CNXFMCG", "aliases": ["NIFTY FMCG", "CNXFMCG"]},
+    {"display": "CNXPSE", "aliases": ["NIFTY PSE", "CNXPSE"]},
+]
+
+BENCHMARK_ALIASES: List[str] = ["NIFTY", "NIFTY 50", "NIFTY50"]
+
+SYMBOL_ALIASES: Dict[str, List[str]] = {
+    "BAJAJ-AUTO": ["BAJAJ-AUTO", "BAJAJ_AUTO"],
+    "BAJAJ_AUTO": ["BAJAJ-AUTO", "BAJAJ_AUTO"],
+    "LTM": ["LTM", "LTIM"],
+    "TMPV": ["TMPV", "TATAMOTORS"],
+    "ETERNAL": ["ETERNAL", "ZOMATO"],
+    "GVT&D": ["GVT&D", "GET&D"],
+    "M&M": ["M&M"],
+}
+
+
+# =====================================================================
+# PINE SCRIPT v6 INDICATOR MATH (Exact Wilder RMA, ATR, ST, RSI, OBV, RS)
+# =====================================================================
+def compute_rma(values: np.ndarray, length: int) -> np.ndarray:
+    """TradingView ta.rma (Wilder's moving average, SMA-seeded)."""
+    n = len(values)
+    out = np.full(n, np.nan, dtype=float)
+    if n < length or length <= 0:
+        return out
+
+    # Find first window with length valid values
+    alpha = 1.0 / float(length)
+    valid = ~np.isnan(values)
+    run = 0
+    seed_idx = -1
+    for i in range(n):
+        if valid[i]:
+            run += 1
+            if run == length:
+                seed_idx = i
+                break
+        else:
+            run = 0
+
+    if seed_idx == -1:
+        return out
+
+    out[seed_idx] = float(np.mean(values[seed_idx - length + 1 : seed_idx + 1]))
+    for i in range(seed_idx + 1, n):
+        v = values[i]
+        if np.isnan(v):
+            out[i] = out[i - 1]
+        else:
+            out[i] = alpha * v + (1.0 - alpha) * out[i - 1]
+    return out
+
+
+def compute_atr(high: np.ndarray, low: np.ndarray, close: np.ndarray, length: int = ST_LEN) -> np.ndarray:
+    """TradingView ta.atr (Wilder's RMA of True Range)."""
+    n = len(close)
+    if n == 0:
+        return np.array([], dtype=float)
+    tr = np.full(n, np.nan, dtype=float)
+    tr[0] = high[0] - low[0]
+    if n > 1:
+        hl = high[1:] - low[1:]
+        hc = np.abs(high[1:] - close[:-1])
+        lc = np.abs(low[1:] - close[:-1])
+        tr[1:] = np.maximum(hl, np.maximum(hc, lc))
+    return compute_rma(tr, length)
+
+
+def compute_supertrend(
+    high: np.ndarray, low: np.ndarray, close: np.ndarray, factor: float, atr_period: int = ST_LEN
+) -> Tuple[np.ndarray, np.ndarray]:
+    """TradingView ta.supertrend(factor, atrPeriod).
+
+    Returns (st_val, direction) where:
+      - direction == -1 means UPTREND / BULL (price above Supertrend)
+      - direction ==  1 means DOWNTREND / BEAR (price below Supertrend)
+    """
+    n = len(close)
+    st_val = np.full(n, np.nan, dtype=float)
+    direction = np.ones(n, dtype=int)  # 1 = bear default (mirrors Pine)
+    if n == 0:
+        return st_val, direction
+
+    atr = compute_atr(high, low, close, atr_period)
+    hl2 = (high + low) / 2.0
+    basic_ub = hl2 + factor * atr
+    basic_lb = hl2 - factor * atr
+
+    final_ub = np.full(n, np.nan, dtype=float)
+    final_lb = np.full(n, np.nan, dtype=float)
+
+    for i in range(n):
+        if np.isnan(atr[i]):
+            if i > 0:
+                direction[i] = direction[i - 1]
+            continue
+
+        bu = basic_ub[i]
+        bl = basic_lb[i]
+
+        if i == 0 or np.isnan(final_ub[i - 1]):
+            final_ub[i] = bu
+            final_lb[i] = bl
+            direction[i] = 1
+        else:
+            prev_ub = final_ub[i - 1]
+            prev_lb = final_lb[i - 1]
+            prev_c = close[i - 1]
+
+            # Pine: upperBand := upperBand < prevUpperBand or close[1] > prevUpperBand ? upperBand : prevUpperBand
+            final_ub[i] = bu if (bu < prev_ub or prev_c > prev_ub) else prev_ub
+            # Pine: lowerBand := lowerBand > prevLowerBand or close[1] < prevLowerBand ? lowerBand : prevLowerBand
+            final_lb[i] = bl if (bl > prev_lb or prev_c < prev_lb) else prev_lb
+
+            prev_dir = direction[i - 1]
+            if prev_dir == -1 and close[i] < final_lb[i]:
+                direction[i] = 1
+            elif prev_dir == 1 and close[i] > final_ub[i]:
+                direction[i] = -1
+            else:
+                direction[i] = prev_dir
+
+        st_val[i] = final_lb[i] if direction[i] == -1 else final_ub[i]
+
+    return st_val, direction
+
+
+def compute_rsi(close: np.ndarray, length: int = RSI_LEN) -> np.ndarray:
+    """TradingView ta.rsi(close, length)."""
+    n = len(close)
+    out = np.full(n, np.nan, dtype=float)
+    if n <= length:
+        return out
+
+    delta = np.full(n, np.nan, dtype=float)
+    delta[1:] = np.diff(close)
+    gain = np.where(np.isnan(delta), np.nan, np.maximum(delta, 0.0))
+    loss = np.where(np.isnan(delta), np.nan, np.maximum(-delta, 0.0))
+
+    avg_gain = compute_rma(gain, length)
+    avg_loss = compute_rma(loss, length)
+
+    for i in range(n):
+        ag = avg_gain[i]
+        al = avg_loss[i]
+        if np.isnan(ag) or np.isnan(al):
+            continue
+        if al == 0.0:
+            out[i] = 100.0 if ag > 0.0 else 50.0
+        else:
+            rs = ag / al
+            out[i] = 100.0 - (100.0 / (1.0 + rs))
+    return out
+
+
+def compute_sma(values: np.ndarray, length: int) -> np.ndarray:
+    """Rolling simple moving average (returns NaN until length bars available)."""
+    if len(values) == 0:
+        return np.array([], dtype=float)
+    return pd.Series(values, dtype=float).rolling(window=length, min_periods=length).mean().to_numpy()
+
+
+def compute_obv(close: np.ndarray, volume: np.ndarray) -> Tuple[np.ndarray, np.ndarray, bool]:
+    """TradingView OBV = ta.cum(nz(math.sign(ta.change(close)), 0) * nz(volume, 0))."""
+    n = len(close)
+    if n == 0:
+        return np.array([], dtype=float), np.array([], dtype=float), False
+    vol = np.nan_to_num(volume.astype(float), nan=0.0)
+    has_vol = bool(np.sum(vol) > 0.0)
+    chg = np.zeros(n, dtype=float)
+    if n > 1:
+        chg[1:] = np.sign(np.diff(close))
+    obv = np.cumsum(chg * vol)
+    obv_sma = compute_sma(obv, OBV_SMA_LEN)
+    return obv, obv_sma, has_vol
+
+
+def _normalize_candles(df_candles: pd.DataFrame) -> pd.DataFrame:
+    """Normalize candle DataFrame to sorted IST columns: timestamp, open, high, low, close, volume."""
+    cols = ["timestamp", "open", "high", "low", "close", "volume"]
+    if df_candles is None or df_candles.empty:
+        return pd.DataFrame(columns=cols)
+    df = df_candles.copy()
+    ts = pd.to_datetime(df["timestamp"])
+    if ts.dt.tz is None:
+        ts = ts.dt.tz_localize(IST)
+    else:
+        ts = ts.dt.tz_convert(IST)
+    df["timestamp"] = ts
+    for col in ("open", "high", "low", "close"):
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    if "volume" in df.columns:
+        df["volume"] = pd.to_numeric(df["volume"], errors="coerce").fillna(0.0)
+    else:
+        df["volume"] = 0.0
+    df = df.dropna(subset=["timestamp", "open", "high", "low", "close"])
+    df = df.sort_values("timestamp").drop_duplicates(subset=["timestamp"], keep="last").reset_index(drop=True)
+    return df[cols]
+
+
+def _align_benchmark_close(ts_series: pd.Series, df_bench: Optional[pd.DataFrame]) -> np.ndarray:
+    """Align benchmark (NSE:NIFTY) close prices to a symbol's timestamps (asof backward)."""
+    n = len(ts_series)
+    if df_bench is None or df_bench.empty or n == 0:
+        return np.full(n, np.nan, dtype=float)
+    b = _normalize_candles(df_bench)[["timestamp", "close"]].rename(columns={"close": "b_close"})
+    if b.empty:
+        return np.full(n, np.nan, dtype=float)
+    left = pd.DataFrame({"timestamp": ts_series.reset_index(drop=True)})
+    merged = pd.merge_asof(left.sort_values("timestamp"), b.sort_values("timestamp"), on="timestamp", direction="backward")
+    return merged["b_close"].to_numpy(dtype=float)
+
+
+def _period_key(dt: datetime, mode: str) -> Tuple[int, ...]:
+    if mode == "PW":
+        iso = dt.isocalendar()
+        return (iso[0], iso[1])
+    if mode == "PM":
+        return (dt.year, dt.month)
+    return (dt.year, dt.month, dt.day)
+
+
+def _is_market_hours_ist(now_dt: datetime) -> bool:
+    if now_dt.weekday() >= 5:
+        return False
+    hm = (now_dt.hour, now_dt.minute)
+    return (9, 15) <= hm <= (15, 30)
+
+
+def format_ist_time(ts_ms: int, target_date_key: Optional[Tuple[int, int, int]], back_days: int, ref_date_key: Tuple[int, int, int]) -> str:
+    """Format timestamp matching f_get_time_str in Q-Trend.txt."""
+    if not ts_ms or ts_ms <= 0:
+        return ""
+    dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=IST)
+    d_key = (dt.year, dt.month, dt.day)
+    if target_date_key is not None and d_key != target_date_key:
+        return ""
+    is_today = (d_key == ref_date_key) or (back_days == 0)
+    date_prefix = "" if is_today else f"{dt.day}/{dt.month} "
+    return f"{date_prefix}{dt.hour}:{dt.minute:02d}"
+
+
+def format_bo_time(ts_ms: int, ref_date_key: Tuple[int, int, int]) -> str:
+    """Format BO timestamp matching f_get_bo_time_str (ignores back_days)."""
+    if not ts_ms or ts_ms <= 0:
+        return ""
+    dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=IST)
+    d_key = (dt.year, dt.month, dt.day)
+    is_today = d_key == ref_date_key
+    date_prefix = "" if is_today else f"{dt.day}/{dt.month} "
+    return f"{date_prefix}{dt.hour}:{dt.minute:02d}"
+
+
+def is_recent_timestamp(ts_ms: int, scan_tf: str, ref_ms: int) -> bool:
+    """Match f_is_recent: 5m -> <=15 min, 15m -> <=30 min, 30m -> <=60 min, 60m -> <=120 min."""
+    if not ts_ms or ts_ms <= 0:
+        return False
+    elapsed_min = (ref_ms - ts_ms) / 60000.0
+    if elapsed_min < 0:
+        return False
+    if scan_tf == "5":
+        return elapsed_min <= 15.0
+    if scan_tf == "15":
+        return elapsed_min <= 30.0
+    return False
+
+
+def format_obv_value(val: float, val50: float) -> str:
+    v = 0.0 if (val is None or np.isnan(val)) else float(val)
+    a = 0.0 if (val50 is None or np.isnan(val50)) else float(val50)
+    abs_v = abs(v)
+    prefix = "-" if v < 0 else ""
+    if abs_v >= 1_000_000_000:
+        s = f"{prefix}{abs_v / 1_000_000_000:.2f}B"
+    elif abs_v >= 1_000_000:
+        s = f"{prefix}{abs_v / 1_000_000:.2f}M"
+    elif abs_v >= 1_000:
+        s = f"{prefix}{abs_v / 1_000:.2f}K"
+    else:
+        s = f"{prefix}{abs_v:.2f}"
+    return f"Bull ({s})" if v > a else f"Bear ({s})"
+
+
+# =====================================================================
+# PART 1: Q-TREND VALUE TABLE (Chart TF vs HTF)
+# =====================================================================
+def compute_value_table_metrics(
+    df_chart: pd.DataFrame,
+    df_htf: Optional[pd.DataFrame],
+    df_bench_chart: Optional[pd.DataFrame],
+    df_bench_htf: Optional[pd.DataFrame],
+) -> Dict[str, Any]:
+    """Compute Part 1 Value Table metrics (ST, RSI, OBV, RS / NIFTY) for Chart & HTF."""
+    def _calc_one(df_in: Optional[pd.DataFrame], df_b: Optional[pd.DataFrame]) -> Dict[str, Any]:
+        df = _normalize_candles(df_in) if df_in is not None else pd.DataFrame()
+        if df.empty:
+            return {"ok": False}
+        h = df["high"].to_numpy(dtype=float)
+        l = df["low"].to_numpy(dtype=float)
+        c = df["close"].to_numpy(dtype=float)
+        v = df["volume"].to_numpy(dtype=float)
+
+        _, st1_dir = compute_supertrend(h, l, c, ST_MULT_FAST, ST_LEN)
+        _, st3_dir = compute_supertrend(h, l, c, ST_MULT_SLOW, ST_LEN)
+        rsi = compute_rsi(c, RSI_LEN)
+        obv, obv50, has_vol = compute_obv(c, v)
+
+        b_close = _align_benchmark_close(df["timestamp"], df_b)
+        rs = np.where((~np.isnan(b_close)) & (b_close != 0), c / b_close, 1.0)
+        rs50 = compute_sma(rs, RS_SMA_LEN)
+
+        t1 = 1 if st3_dir[-1] == -1 else -1
+        t2 = 1 if st1_dir[-1] == -1 else -1
+        st_state = 1 if (t1 == 1 and t2 == 1) else (-1 if (t1 == -1 and t2 == -1) else 0)
+        last_rsi = 50.0 if np.isnan(rsi[-1]) else float(rsi[-1])
+        last_obv = 0.0 if np.isnan(obv[-1]) else float(obv[-1])
+        last_obv50 = 0.0 if np.isnan(obv50[-1]) else float(obv50[-1])
+        last_rs = 1.0 if np.isnan(rs[-1]) else float(rs[-1])
+        last_rs50 = 1.0 if np.isnan(rs50[-1]) else float(rs50[-1])
+
+        return {
+            "ok": True,
+            "st_text": "Bull" if t1 == 1 else "Bear",
+            "st_state": st_state,
+            "rsi_val": round(last_rsi, 2),
+            "rsi_text": f"Bull ({last_rsi:.2f})" if last_rsi > RSI_LEVEL else f"Bear ({last_rsi:.2f})",
+            "rsi_bull": last_rsi > RSI_LEVEL,
+            "obv_val": last_obv,
+            "obv_bull": (last_obv > last_obv50) if has_vol else True,
+            "obv_text": format_obv_value(last_obv, last_obv50) if has_vol else "N/A (No Vol)",
+            "has_vol": has_vol,
+            "rs_val": round(last_rs, 4),
+            "rs_bull": last_rs > last_rs50,
+            "rs_text": f"Bull ({last_rs:.4f})" if last_rs > last_rs50 else f"Bear ({last_rs:.4f})",
+        }
+
+    return {
+        "chart": _calc_one(df_chart, df_bench_chart),
+        "htf": _calc_one(df_htf, df_bench_htf),
+    }
+
+
+# =====================================================================
+# PART 2: TREND & MOMENTUM SCANNER (Exact f_signal_data port)
+# =====================================================================
+def analyze_symbol_from_candles(
+    symbol: str,
+    df_candles: pd.DataFrame,
+    df_bench: Optional[pd.DataFrame] = None,
+    scan_tf: str = "5",
+    bo_period: str = "PD",
+    bo_candle_size: float = 0.25,
+    cr_back_days: int = 0,
+    st_cr_back_days: int = 0,
+    live_ltp: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Run full Q-Trend Scanner v2.0 logic across an ordered OHLCV candle DataFrame."""
+    df = _normalize_candles(df_candles)
+    if df.empty:
+        return {"Symbol": symbol, "HasData": False}
+
+    n = len(df)
+    ts_list = [t.to_pydatetime() for t in df["timestamp"]]
+    o_arr = df["open"].to_numpy(dtype=float)
+    h_arr = df["high"].to_numpy(dtype=float)
+    l_arr = df["low"].to_numpy(dtype=float)
+    c_arr = df["close"].to_numpy(dtype=float)
+    v_arr = df["volume"].to_numpy(dtype=float)
+
+    # Core indicators
+    _, st1_dir = compute_supertrend(h_arr, l_arr, c_arr, ST_MULT_FAST, ST_LEN)
+    _, st3_dir = compute_supertrend(h_arr, l_arr, c_arr, ST_MULT_SLOW, ST_LEN)
+    rsi_arr = compute_rsi(c_arr, RSI_LEN)
+    obv_arr, obv_sma_arr, has_vol = compute_obv(c_arr, v_arr)
+
+    b_close = _align_benchmark_close(df["timestamp"], df_bench)
+    has_bench = bool(np.any(~np.isnan(b_close) & (b_close != 0)))
+    rs_arr = np.where((~np.isnan(b_close)) & (b_close != 0), c_arr / b_close, 1.0)
+    rs_sma_arr = compute_sma(rs_arr, RS_SMA_LEN)
+
+    # Rolling per-day history arrays (up to 29 trading days matching Q-Trend.txt)
+    max_hist = 29
+    day_keys: List[Tuple[int, int, int]] = []
+    cross_times: List[int] = [0]
+    st_cross_times: List[int] = [0]
+    day_sig_state: List[int] = [0]
+    day_close: List[float] = [0.0]
+    day_r: List[float] = [50.0]
+    day_obv: List[float] = [0.0]
+    day_st: List[int] = [0]
+    day_st_cr_dir: List[int] = [0]
+    day_pct: List[float] = [0.0]
+    day_bo_time: List[int] = [0]
+    day_bo_dir: List[int] = [0]
+
+    prev_day_close = np.nan
+    last_day_key: Optional[Tuple[int, int, int]] = None
+
+    # BO period state
+    pd_h = np.nan
+    pd_l = np.nan
+    cur_h = np.nan
+    cur_l = np.nan
+    last_bo_key: Optional[Tuple[int, ...]] = None
+    bo_time_ms = 0
+    bo_dir = 0
+
+    prev_sig = 0
+    prev_st3_dir = int(st3_dir[0])
+    prev_close = np.nan
+    last_ts_ms = 0
+
+    for i in range(n):
+        dt = ts_list[i]
+        ts_ms = int(dt.timestamp() * 1000)
+        o, h, l, c = o_arr[i], h_arr[i], l_arr[i], c_arr[i]
+
+        d_key = (dt.year, dt.month, dt.day)
+        is_new_day = last_day_key is not None and d_key != last_day_key
+        if last_day_key is None:
+            day_keys.append(d_key)
+        elif is_new_day:
+            prev_day_close = prev_close
+            day_keys.insert(0, d_key)
+            cross_times.insert(0, 0)
+            st_cross_times.insert(0, 0)
+            day_sig_state.insert(0, 0)
+            day_close.insert(0, 0.0)
+            day_r.insert(0, 50.0)
+            day_obv.insert(0, 0.0)
+            day_st.insert(0, 0)
+            day_st_cr_dir.insert(0, 0)
+            day_pct.insert(0, 0.0)
+            day_bo_time.insert(0, 0)
+            day_bo_dir.insert(0, 0)
+            if len(cross_times) > max_hist:
+                day_keys.pop()
+                cross_times.pop()
+                st_cross_times.pop()
+                day_sig_state.pop()
+                day_close.pop()
+                day_r.pop()
+                day_obv.pop()
+                day_st.pop()
+                day_st_cr_dir.pop()
+                day_pct.pop()
+                day_bo_time.pop()
+                day_bo_dir.pop()
+        last_day_key = d_key
+
+        # BO period tracking
+        b_key = _period_key(dt, bo_period)
+        is_new_bo = last_bo_key is not None and b_key != last_bo_key
+        if is_new_bo:
+            pd_h = cur_h
+            pd_l = cur_l
+            cur_h = h
+            cur_l = l
+            bo_time_ms = 0
+            bo_dir = 0
+        else:
+            cur_h = h if np.isnan(cur_h) else max(cur_h, h)
+            cur_l = l if np.isnan(cur_l) else min(cur_l, l)
+        last_bo_key = b_key
+
+        c_size_pct = (abs(c - o) / o) * 100.0 if o != 0 else 0.0
+        if not np.isnan(prev_close) and not np.isnan(pd_h) and not np.isnan(pd_l):
+            cross_up = c > pd_h and prev_close <= pd_h
+            cross_dn = c < pd_l and prev_close >= pd_l
+            if cross_up and c_size_pct >= bo_candle_size:
+                bo_time_ms = ts_ms
+                bo_dir = 1
+            elif cross_dn and c_size_pct >= bo_candle_size:
+                bo_time_ms = ts_ms
+                bo_dir = -1
+
+        # Quad Trend states
+        d1 = int(st1_dir[i])
+        d3 = int(st3_dir[i])
+        st_state = 1 if (d1 == -1 and d3 == -1) else (-1 if (d1 == 1 and d3 == 1) else 0)
+
+        st3_cross = (i > 0) and (d3 != prev_st3_dir)
+        st3_cross_dir = 1 if d3 == -1 else -1
+
+        r_val = float(rsi_arr[i]) if not np.isnan(rsi_arr[i]) else np.nan
+        obv_val = float(obv_arr[i])
+        obv_s = float(obv_sma_arr[i]) if not np.isnan(obv_sma_arr[i]) else np.nan
+        rs_val = float(rs_arr[i])
+        rs_s = float(rs_sma_arr[i]) if not np.isnan(rs_sma_arr[i]) else np.nan
+
+        bull_obv = (obv_val > obv_s) if (has_vol and not np.isnan(obv_s)) else (True if not has_vol else False)
+        obv_flag = 1.0 if (not np.isnan(obv_s) and obv_val > obv_s) else -1.0
+        bull_rs = (rs_val > rs_s) if (has_bench and not np.isnan(rs_s)) else False
+        bear_rs = (rs_val < rs_s) if (has_bench and not np.isnan(rs_s)) else False
+
+        bull = (
+            (d1 == -1)
+            and (d3 == -1)
+            and (not np.isnan(r_val) and r_val > RSI_LEVEL)
+            and bull_obv
+            and bull_rs
+        )
+        bear = (
+            (d1 == 1)
+            and (d3 == 1)
+            and (not np.isnan(r_val) and r_val < RSI_LEVEL)
+            and (not bull_obv)
+            and bear_rs
+        )
+        sig = 1 if bull else (-1 if bear else 0)
+        is_cross = (i > 0) and (sig != prev_sig) and (sig != 0)
+
+        if is_cross:
+            cross_times[0] = ts_ms
+        if st3_cross:
+            st_cross_times[0] = ts_ms
+            day_st_cr_dir[0] = st3_cross_dir
+
+        pct_chg = (
+            (c - prev_day_close) / prev_day_close * 100.0
+            if (not np.isnan(prev_day_close) and prev_day_close != 0)
+            else 0.0
+        )
+
+        day_sig_state[0] = sig
+        day_close[0] = c
+        day_r[0] = 50.0 if np.isnan(r_val) else r_val
+        day_obv[0] = obv_flag
+        day_st[0] = st_state
+        day_pct[0] = pct_chg
+        day_bo_time[0] = bo_time_ms
+        day_bo_dir[0] = bo_dir
+
+        prev_sig = sig
+        prev_st3_dir = d3
+        prev_close = c
+        last_ts_ms = ts_ms
+
+    # Pick requested lookback indices (clamped safely)
+    safe_bd = max(0, min(int(cr_back_days), len(cross_times) - 1))
+    safe_st_bd = max(0, min(int(st_cr_back_days), len(st_cross_times) - 1))
+
+    ret_tzero_ms = cross_times[safe_bd]
+    ret_sig = day_sig_state[safe_bd]
+    ret_st_cr_ms = st_cross_times[safe_st_bd]
+    ret_st_cr_dir = day_st_cr_dir[safe_st_bd]
+    ret_close = day_close[safe_bd]
+    ret_rsi = day_r[safe_bd]
+    ret_obv = day_obv[safe_bd]
+    ret_st = day_st[safe_bd]
+    ret_pct = day_pct[safe_bd]
+    ret_bo_ms = day_bo_time[0]
+    ret_bo_dir = day_bo_dir[0]
+
+    # Live LTP overlay only when viewing today (back_days == 0)
+    now_ist = datetime.now(IST)
+    now_ms = int(now_ist.timestamp() * 1000)
+    is_live_session = bool(live_ltp is not None and live_ltp > 0 and _is_market_hours_ist(now_ist))
+
+    if safe_bd == 0 and live_ltp is not None and live_ltp > 0:
+        ret_close = float(live_ltp)
+        if not np.isnan(prev_day_close) and prev_day_close != 0:
+            ret_pct = (ret_close - prev_day_close) / prev_day_close * 100.0
+
+    # Live BO breakout check during market hours
+    if is_live_session and safe_bd == 0 and not np.isnan(pd_h) and not np.isnan(pd_l):
+        last_open = float(o_arr[-1])
+        live_c_size_pct = (abs(ret_close - last_open) / last_open) * 100.0 if last_open != 0 else 0.0
+        if ret_close > pd_h and prev_close <= pd_h and live_c_size_pct >= bo_candle_size:
+            ret_bo_ms = now_ms
+            ret_bo_dir = 1
+        elif ret_close < pd_l and prev_close >= pd_l and live_c_size_pct >= bo_candle_size:
+            ret_bo_ms = now_ms
+            ret_bo_dir = -1
+
+    ref_date_key = day_keys[0] if day_keys else (now_ist.year, now_ist.month, now_ist.day)
+    tzero_date_key = day_keys[safe_bd] if safe_bd < len(day_keys) else ref_date_key
+    dx_date_key = day_keys[safe_st_bd] if safe_st_bd < len(day_keys) else ref_date_key
+
+    tzero_str = format_ist_time(ret_tzero_ms, tzero_date_key, safe_bd, ref_date_key) if ret_sig != 0 else ""
+    dx_str = format_ist_time(ret_st_cr_ms, dx_date_key, safe_st_bd, ref_date_key) if ret_st_cr_dir != 0 else ""
+    bo_str = format_bo_time(ret_bo_ms, ref_date_key) if ret_bo_dir != 0 else ""
+
+    ref_ms = max(last_ts_ms, now_ms) if is_live_session else last_ts_ms
+    tzero_recent = is_recent_timestamp(ret_tzero_ms, scan_tf, ref_ms) if tzero_str else False
+    dx_recent = is_recent_timestamp(ret_st_cr_ms, scan_tf, ref_ms) if dx_str else False
+
+    rs_last_bull = bool(
+        has_bench
+        and not np.isnan(rs_sma_arr[-1])
+        and rs_arr[-1] > rs_sma_arr[-1]
+    )
+
+    return {
+        "Symbol": symbol,
+        "HasData": True,
+        "LTP": round(float(ret_close), 2),
+        "% CHG": round(float(ret_pct), 2),
+        "RSI": round(float(ret_rsi), 2),
+        "OBV": "Up" if ret_obv > 0 else ("Down" if has_vol else "N/A"),
+        "obv_flag": float(ret_obv),
+        "has_vol": has_vol,
+        "st_state": int(ret_st),
+        "st_fast_dir": int(st1_dir[-1]),
+        "st_slow_dir": int(st3_dir[-1]),
+        "rs_bull": rs_last_bull,
+        "DX-Trend": dx_str,
+        "dx_time_ms": int(ret_st_cr_ms) if dx_str else 0,
+        "dx_dir": int(ret_st_cr_dir),
+        "dx_recent": dx_recent,
+        "T-Zero": tzero_str,
+        "tzero_time_ms": int(ret_tzero_ms) if tzero_str else 0,
+        "sig": int(ret_sig),
+        "tzero_recent": tzero_recent,
+        "BO": bo_str,
+        "bo_time_ms": int(ret_bo_ms) if bo_str else 0,
+        "bo_dir": int(ret_bo_dir),
+        "BO High": round(float(pd_h), 2) if not np.isnan(pd_h) else np.nan,
+        "BO Low": round(float(pd_l), 2) if not np.isnan(pd_l) else np.nan,
+    }
+
+
+def analyze_symbol_from_ohlc(
+    symbol: str,
+    ltp: float,
+    prev_day_close: Optional[float] = None,
+    bo_prev_h: Optional[float] = None,
+    bo_prev_l: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Lightweight Bhavcopy EOD fallback when no intraday/multi-day candle history exists."""
+    price = float(ltp) if (ltp is not None and not pd.isna(ltp) and ltp > 0) else 0.0
+    if price <= 0:
+        return {"Symbol": symbol, "HasData": False}
+    pdc = float(prev_day_close) if (prev_day_close is not None and not pd.isna(prev_day_close) and prev_day_close > 0) else price
+    pct_chg = (price - pdc) / pdc * 100.0 if pdc != 0 else 0.0
+    return {
+        "Symbol": symbol,
+        "HasData": True,
+        "LTP": round(price, 2),
+        "% CHG": round(pct_chg, 2),
+        "RSI": 50.0,
+        "OBV": "N/A",
+        "obv_flag": 0.0,
+        "has_vol": False,
+        "st_state": 0,
+        "st_fast_dir": 0,
+        "st_slow_dir": 0,
+        "rs_bull": False,
+        "DX-Trend": "",
+        "dx_time_ms": 0,
+        "dx_dir": 0,
+        "dx_recent": False,
+        "T-Zero": "",
+        "tzero_time_ms": 0,
+        "sig": 0,
+        "tzero_recent": False,
+        "BO": "",
+        "bo_time_ms": 0,
+        "bo_dir": 0,
+        "BO High": round(float(bo_prev_h), 2) if (bo_prev_h is not None and not pd.isna(bo_prev_h)) else np.nan,
+        "BO Low": round(float(bo_prev_l), 2) if (bo_prev_l is not None and not pd.isna(bo_prev_l)) else np.nan,
+    }
+
+
+def sort_scanner_df(df: pd.DataFrame, sort_sel: str) -> pd.DataFrame:
+    """Sort scanner DataFrame matching all 8 Q-Trend.txt sort modes."""
+    if df.empty:
+        return df
+
+    if sort_sel == "Alphabetical":
+        return df.sort_values(by=["Symbol"], ascending=[True]).reset_index(drop=True)
+    if sort_sel == "Price":
+        return df.sort_values(by=["LTP", "Symbol"], ascending=[False, True]).reset_index(drop=True)
+    if sort_sel == "Percentage":
+        return df.sort_values(by=["% CHG", "Symbol"], ascending=[False, True]).reset_index(drop=True)
+    if sort_sel == "RSI":
+        return df.sort_values(by=["RSI", "Symbol"], ascending=[False, True]).reset_index(drop=True)
+    if sort_sel == "OBV":
+        return df.sort_values(by=["obv_flag", "% CHG", "Symbol"], ascending=[False, False, True]).reset_index(drop=True)
+    if sort_sel in ("T-Zero", "DX-Trend", "BO"):
+        ms_col = {"T-Zero": "tzero_time_ms", "DX-Trend": "dx_time_ms", "BO": "bo_time_ms"}[sort_sel]
+        tmp = df.copy()
+        tmp["_has_ts"] = (tmp[ms_col] > 0).astype(int)
+        tmp = tmp.sort_values(by=["_has_ts", ms_col, "Symbol"], ascending=[False, False, True])
+        return tmp.drop(columns=["_has_ts"]).reset_index(drop=True)
+
+    return df.sort_values(by=["% CHG", "Symbol"], ascending=[False, True]).reset_index(drop=True)

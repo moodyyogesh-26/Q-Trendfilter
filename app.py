@@ -1,0 +1,2029 @@
+"""Q-Trend Filter — Streamlit Multi-Asset Quad Trend Scanner v2.0.
+
+Combines Camarilla Filter's Definedge/Upstox auth, live LTP (WebSocket + REST),
+daily NSE.json auto-updater, and NSE Bhavcopy fetchers/uploaders with the full
+Q-Trend Scanner v2.0 Pine Script v6 logic for Spot & Indices and Options.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+import pandas as pd
+import streamlit as st
+
+from broker_api import (
+    fetch_candles_batch,
+    fetch_candles_definedge,
+    fetch_candles_upstox,
+    fetch_ltp,
+    login_definedge_step1,
+    login_definedge_step2,
+)
+from nse_data import (
+    FILES,
+    NSE_JSON_PATH,
+    download_nse_json,
+    ensure_fresh_nse_json,
+    extract_cm_ohlc_from_bhavcopy,
+    fetch_nse_bhavcopy_range,
+    fetch_single_nse_bhavcopy,
+    get_ist_now,
+    load_api_creds,
+    load_ltp_cache,
+    load_meta,
+    load_nse_instruments,
+    process_fo_bhavcopy,
+    process_uploaded_files,
+    resolve_benchmark_instrument,
+    resolve_index_instruments,
+    resolve_stock_instruments,
+    save_api_creds,
+    save_ltp_cache,
+    save_meta,
+)
+from qtrend import (
+    HTF_OPTIONS,
+    PERIOD_OPTIONS,
+    SCAN_TF_OPTIONS,
+    SORT_OPTIONS,
+    STOCK_GROUPS,
+    analyze_symbol_from_candles,
+    analyze_symbol_from_ohlc,
+    compute_value_table_metrics,
+    sort_scanner_df,
+)
+
+st.set_page_config(
+    page_title="Q-Trend Filter",
+    page_icon="📈",
+    layout="wide",
+)
+
+# =====================================================================
+# THEME SYSTEM (Mirrors Camarilla Filter automatic Light / Dark theming)
+# =====================================================================
+THEMES = {
+    "light": {
+        "sidebar_bg": "#f0f2f6",
+        "surface": "#ffffff",
+        "surface_alt": "#f1f5f9",
+        "border": "#e2e8f0",
+        "text": "#0f172a",
+        "muted": "#64748b",
+        "topbar_grad": "linear-gradient(135deg, #ffffff 0%, #f1f5f9 100%)",
+        "pill_bg": "#ffffff",
+        "pill_text": "#334155",
+        "live_bg": "#ecfdf5",
+        "live_border": "#a7f3d0",
+        "live_text": "#065f46",
+        "cached_bg": "#fffbeb",
+        "cached_border": "#fde68a",
+        "cached_text": "#92400e",
+        "mode_bg": "#eff6ff",
+        "mode_border": "#bfdbfe",
+        "mode_text": "#1e40af",
+        "dte_bg": "#dbeafe",
+        "dte_text": "#1d4ed8",
+        "green_bg": "rgba(16, 185, 129, 0.22)",
+        "red_bg": "rgba(239, 68, 68, 0.22)",
+        "gray_bg": "rgba(148, 163, 184, 0.20)",
+        "yellow_bg": "rgba(250, 204, 21, 0.45)",
+        "purple_bg": "rgba(168, 85, 247, 0.28)",
+        "kpi_green": "#059669",
+        "kpi_red": "#dc2626",
+        "kpi_blue": "#0284c7",
+        "kpi_purple": "#7e22ce",
+    },
+    "dark": {
+        "sidebar_bg": "#262730",
+        "surface": "#111827",
+        "surface_alt": "#1e293b",
+        "border": "#1f2937",
+        "text": "#f1f5f9",
+        "muted": "#94a3b8",
+        "topbar_grad": "linear-gradient(135deg, #111827 0%, #0f172a 100%)",
+        "pill_bg": "#1e293b",
+        "pill_text": "#e2e8f0",
+        "live_bg": "#064e3b",
+        "live_border": "#065f46",
+        "live_text": "#6ee7b7",
+        "cached_bg": "#451a03",
+        "cached_border": "#92400e",
+        "cached_text": "#fcd34d",
+        "mode_bg": "#172554",
+        "mode_border": "#1e40af",
+        "mode_text": "#93c5fd",
+        "dte_bg": "#1e3a8a",
+        "dte_text": "#bfdbfe",
+        "green_bg": "rgba(16, 185, 129, 0.30)",
+        "red_bg": "rgba(239, 68, 68, 0.30)",
+        "gray_bg": "rgba(148, 163, 184, 0.22)",
+        "yellow_bg": "rgba(250, 204, 21, 0.38)",
+        "purple_bg": "rgba(168, 85, 247, 0.35)",
+        "kpi_green": "#34d399",
+        "kpi_red": "#f87171",
+        "kpi_blue": "#38bdf8",
+        "kpi_purple": "#c084fc",
+    },
+}
+
+
+def get_active_theme_mode() -> str:
+    try:
+        st_theme = getattr(getattr(st.context, "theme", None), "type", None)
+    except Exception:
+        st_theme = None
+    return st_theme if st_theme in ("light", "dark") else "light"
+
+
+def inject_theme_css(theme_mode: str) -> None:
+    t = THEMES.get(theme_mode, THEMES["light"])
+    st.markdown(f"""
+<style>
+    hr {{ margin-top: 0.45em !important; margin-bottom: 0.45em !important; }}
+    .block-container {{
+        padding-top: 2.1rem !important;
+        padding-bottom: 1.0rem !important;
+        max-width: 100% !important;
+    }}
+    header[data-testid="stHeader"] {{
+        background-color: transparent !important;
+        z-index: 99 !important;
+    }}
+    div[data-testid="stButton"] > button,
+    div[data-testid="stDownloadButton"] > button {{
+        border-radius: 8px !important;
+        font-weight: 600 !important;
+    }}
+    div[data-testid="stDataFrame"] {{
+        font-weight: 600 !important;
+        border-radius: 10px;
+    }}
+
+    /* Docked Right Filter Sidebar */
+    .st-key-right_filter_sidebar {{
+        position: fixed !important;
+        top: 0 !important;
+        right: 0 !important;
+        width: 320px !important;
+        height: 100vh !important;
+        overflow-y: auto !important;
+        z-index: 998 !important;
+        background-color: {t['sidebar_bg']} !important;
+        border-left: 1px solid {t['border']} !important;
+        padding: 3.3rem 1rem 1.5rem 1rem !important;
+        box-shadow: -4px 0 18px rgba(15, 23, 42, 0.08) !important;
+        transition: transform 0.2s ease, opacity 0.2s ease !important;
+    }}
+    body:has(#qf-filter-toggle-cb:checked) .st-key-right_filter_sidebar {{
+        transform: translateX(100%) !important;
+        opacity: 0 !important;
+        pointer-events: none !important;
+    }}
+    @media (min-width: 992px) {{
+        body:not(:has(#qf-filter-toggle-cb:checked)):has(.st-key-right_filter_sidebar) .block-container {{
+            padding-right: 340px !important;
+        }}
+        body:has(#qf-filter-toggle-cb:checked):has(.st-key-right_filter_sidebar) .block-container {{
+            padding-right: 3.5rem !important;
+        }}
+    }}
+    .qf-sidebar-arrow-btn {{
+        background: transparent;
+        border: none;
+        border-radius: 0.5rem;
+        padding: 0.25rem;
+        width: 2.25rem;
+        height: 2.25rem;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        color: {t['muted']};
+        cursor: pointer;
+    }}
+    .qf-sidebar-arrow-btn:hover {{
+        background: rgba(151, 166, 195, 0.18);
+        color: {t['text']};
+    }}
+    .qf-material-icon {{
+        font-family: "Material Symbols Rounded";
+        font-weight: 400;
+        font-size: 1.5rem;
+        line-height: 1;
+        user-select: none;
+    }}
+    .qf-filter-expand-btn {{
+        position: fixed !important;
+        top: 3.35rem !important;
+        right: 0.75rem !important;
+        z-index: 998 !important;
+    }}
+    body:not(:has(#qf-filter-toggle-cb:checked)) .qf-filter-expand-btn {{ display: none !important; }}
+    body:has(#qf-filter-toggle-cb:checked) .qf-filter-expand-btn {{ display: inline-flex !important; }}
+
+    /* Top Header Card */
+    .qf-topbar {{
+        background: {t['topbar_grad']};
+        border: 1px solid {t['border']};
+        border-radius: 14px;
+        padding: 13px 18px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 12px;
+        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+        margin-bottom: 0.75rem;
+    }}
+    .qf-title {{
+        margin: 0;
+        color: {t['text']};
+        font-size: 1.48rem;
+        font-weight: 700;
+        line-height: 1.2;
+        letter-spacing: -0.02em;
+    }}
+    .qf-subtitle {{
+        color: {t['muted']};
+        font-size: 0.8rem;
+        font-weight: 500;
+        margin-top: 2px;
+    }}
+    .qf-badges {{
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-left: auto;
+    }}
+    .qf-pill {{
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 5px 12px;
+        border-radius: 999px;
+        font-size: 0.81rem;
+        font-weight: 600;
+        border: 1px solid {t['border']};
+        background: {t['pill_bg']};
+        color: {t['pill_text']};
+        white-space: nowrap;
+    }}
+    .qf-pill-live {{ background: {t['live_bg']}; border-color: {t['live_border']}; color: {t['live_text']}; }}
+    .qf-pill-cached {{ background: {t['cached_bg']}; border-color: {t['cached_border']}; color: {t['cached_text']}; }}
+    .qf-pill-mode {{ background: {t['mode_bg']}; border-color: {t['mode_border']}; color: {t['mode_text']}; }}
+    .qf-dte-chip {{
+        background: {t['dte_bg']};
+        color: {t['dte_text']};
+        padding: 1px 7px;
+        border-radius: 999px;
+        font-size: 0.75rem;
+        font-weight: 700;
+    }}
+    .qf-meta-row {{
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 8px;
+        color: {t['muted']};
+        font-size: 0.85rem;
+        margin: 0.15rem 0 0.35rem 0;
+    }}
+    .qf-dot {{ width: 8px; height: 8px; border-radius: 50%; display: inline-block; }}
+    .qf-dot-live {{ background: #10b981; animation: qfPulse 2s infinite; }}
+    .qf-dot-cached {{ background: #f59e0b; }}
+    @keyframes qfPulse {{
+        0% {{ box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.7); }}
+        70% {{ box-shadow: 0 0 0 6px rgba(16, 185, 129, 0); }}
+        100% {{ box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }}
+    }}
+
+    /* Chips & KPI Strip */
+    .qf-active-bar {{
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-bottom: 0.45rem;
+    }}
+    .qf-chip {{
+        display: inline-flex;
+        padding: 3px 10px;
+        border-radius: 999px;
+        font-size: 0.76rem;
+        font-weight: 600;
+        background: {t['surface_alt']};
+        border: 1px solid {t['border']};
+        color: {t['pill_text']};
+    }}
+    .qf-kpi-grid {{
+        display: grid;
+        grid-template-columns: repeat(5, minmax(0, 1fr));
+        gap: 10px;
+        margin: 0.3rem 0 0.75rem 0;
+    }}
+    @media (max-width: 1180px) {{
+        .qf-kpi-grid {{
+            grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+        }}
+    }}
+    .qf-kpi-card {{
+        background: {t['surface']};
+        border: 1px solid {t['border']};
+        border-radius: 10px;
+        padding: 10px 14px;
+        box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+    }}
+    .qf-kpi-label {{
+        font-size: 0.70rem;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        color: {t['muted']};
+        margin-bottom: 3px;
+    }}
+    .qf-kpi-value {{
+        font-size: 1.22rem;
+        font-weight: 700;
+        color: {t['text']};
+        line-height: 1.25;
+    }}
+    .qf-kpi-sub {{ font-size: 0.75rem; color: {t['muted']}; margin-top: 2px; font-weight: 500; }}
+
+    /* Aligned Section Header Cards + CSV Button Row */
+    .st-key-hdr_row_qt_fo_ce,
+    .st-key-hdr_row_qt_fo_pe,
+    .st-key-hdr_row_qt_stocks,
+    .st-key-hdr_row_qt_indices {{
+        display: flex !important;
+        flex-direction: row !important;
+        flex-wrap: nowrap !important;
+        align-items: center !important;
+        gap: 8px !important;
+        width: 100% !important;
+        margin: 0.15rem 0 -0.4rem 0 !important;
+    }}
+    .st-key-hdr_row_qt_fo_ce > [data-testid="stElementContainer"],
+    .st-key-hdr_row_qt_fo_pe > [data-testid="stElementContainer"],
+    .st-key-hdr_row_qt_stocks > [data-testid="stElementContainer"],
+    .st-key-hdr_row_qt_indices > [data-testid="stElementContainer"] {{
+        margin: 0 !important;
+        padding: 0 !important;
+        display: flex !important;
+        align-items: center !important;
+    }}
+    .st-key-hdr_row_qt_fo_ce > [data-testid="stElementContainer"]:first-child,
+    .st-key-hdr_row_qt_fo_pe > [data-testid="stElementContainer"]:first-child,
+    .st-key-hdr_row_qt_stocks > [data-testid="stElementContainer"]:first-child,
+    .st-key-hdr_row_qt_indices > [data-testid="stElementContainer"]:first-child {{
+        flex: 1 1 0% !important;
+        width: auto !important;
+        min-width: 0 !important;
+    }}
+    .st-key-hdr_row_qt_fo_ce > [data-testid="stElementContainer"]:last-child,
+    .st-key-hdr_row_qt_fo_pe > [data-testid="stElementContainer"]:last-child,
+    .st-key-hdr_row_qt_stocks > [data-testid="stElementContainer"]:last-child,
+    .st-key-hdr_row_qt_indices > [data-testid="stElementContainer"]:last-child {{
+        flex: 0 0 auto !important;
+        width: auto !important;
+    }}
+    .st-key-hdr_row_qt_fo_ce [data-testid="stMarkdown"],
+    .st-key-hdr_row_qt_fo_pe [data-testid="stMarkdown"],
+    .st-key-hdr_row_qt_stocks [data-testid="stMarkdown"],
+    .st-key-hdr_row_qt_indices [data-testid="stMarkdown"],
+    .st-key-hdr_row_qt_fo_ce [data-testid="stMarkdownContainer"],
+    .st-key-hdr_row_qt_fo_pe [data-testid="stMarkdownContainer"],
+    .st-key-hdr_row_qt_stocks [data-testid="stMarkdownContainer"],
+    .st-key-hdr_row_qt_indices [data-testid="stMarkdownContainer"] {{
+        margin: 0 !important;
+        padding: 0 !important;
+        width: 100% !important;
+        display: flex !important;
+        align-items: center !important;
+    }}
+    .st-key-hdr_row_qt_fo_ce div[data-testid="stDownloadButton"],
+    .st-key-hdr_row_qt_fo_pe div[data-testid="stDownloadButton"],
+    .st-key-hdr_row_qt_stocks div[data-testid="stDownloadButton"],
+    .st-key-hdr_row_qt_indices div[data-testid="stDownloadButton"] {{
+        margin: 0 !important;
+        padding: 0 !important;
+        display: flex !important;
+        align-items: center !important;
+        flex: 0 0 auto !important;
+    }}
+    .st-key-hdr_row_qt_fo_ce div[data-testid="stDownloadButton"] > button,
+    .st-key-hdr_row_qt_fo_pe div[data-testid="stDownloadButton"] > button,
+    .st-key-hdr_row_qt_stocks div[data-testid="stDownloadButton"] > button,
+    .st-key-hdr_row_qt_indices div[data-testid="stDownloadButton"] > button {{
+        height: 44px !important;
+        min-height: 44px !important;
+        padding: 0 14px !important;
+        margin: 0 !important;
+        white-space: nowrap !important;
+        border-radius: 10px !important;
+        box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05) !important;
+    }}
+    .qf-section-hdr {{
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+        width: 100%;
+        height: 44px;
+        min-height: 44px;
+        box-sizing: border-box;
+        padding: 0 14px;
+        border-radius: 10px;
+        border: 1px solid {t['border']};
+        background: {t['surface']};
+        margin: 0;
+        font-weight: 700;
+        font-size: 0.98rem;
+        color: {t['text']};
+        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+    }}
+    .qf-section-hdr-ce {{
+        border-left: 4px solid {t['kpi_green']};
+        background: linear-gradient(90deg, {t['live_bg']} 0%, {t['surface']} 55%);
+    }}
+    .qf-section-hdr-pe {{
+        border-left: 4px solid {t['kpi_red']};
+        background: linear-gradient(90deg, {t['red_bg']} 0%, {t['surface']} 55%);
+    }}
+    .qf-section-hdr-spot {{
+        border-left: 4px solid {t['kpi_blue']};
+        background: linear-gradient(90deg, {t['mode_bg']} 0%, {t['surface']} 55%);
+    }}
+    .qf-count-pill {{
+        background: {t['surface_alt']};
+        border: 1px solid {t['border']};
+        color: {t['pill_text']};
+        padding: 2px 10px;
+        border-radius: 999px;
+        font-size: 0.78rem;
+        font-weight: 700;
+        white-space: nowrap;
+    }}
+    .qf-count-pill-ce {{
+        background: {t['live_bg']};
+        border-color: {t['live_border']};
+        color: {t['live_text']};
+    }}
+    .qf-count-pill-pe {{
+        background: {t['red_bg']};
+        border-color: {t['kpi_red']};
+        color: {t['kpi_red']};
+    }}
+    .qf-count-pill-spot {{
+        background: {t['mode_bg']};
+        border-color: {t['mode_border']};
+        color: {t['mode_text']};
+    }}
+    .qf-vt-table {{
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 0.86rem;
+        margin-top: 0.25rem;
+    }}
+    .qf-vt-table th, .qf-vt-table td {{
+        border: 1px solid {t['border']};
+        padding: 6px 12px;
+        text-align: center;
+        font-weight: 600;
+    }}
+    .qf-vt-table th {{
+        background: {t['surface_alt']};
+        color: {t['text']};
+    }}
+</style>
+""", unsafe_allow_html=True)
+
+
+THEME_MODE = get_active_theme_mode()
+THEME = THEMES[THEME_MODE]
+inject_theme_css(THEME_MODE)
+
+
+def render_header(
+    provider: Optional[str] = None,
+    is_live: bool = False,
+    data_mode: str = "",
+    bench_ok: bool = False,
+) -> None:
+    now_str = get_ist_now().strftime("%H:%M:%S")
+    feed_pill = ""
+    if provider:
+        if is_live:
+            feed_pill = (
+                f'<span class="qf-pill qf-pill-live">'
+                f'<span class="qf-dot qf-dot-live"></span>Live: {provider}</span>'
+            )
+        else:
+            feed_pill = (
+                f'<span class="qf-pill qf-pill-cached">'
+                f'<span class="qf-dot qf-dot-cached"></span>{provider}: EOD / Offline</span>'
+            )
+    mode_pill = f'<span class="qf-pill qf-pill-mode">{data_mode}</span>' if data_mode else ""
+    rs_pill = (
+        '<span class="qf-pill qf-pill-live">RS: NIFTY ✓</span>'
+        if bench_ok
+        else '<span class="qf-pill">RS: NIFTY —</span>'
+    )
+    time_pill = f'<span class="qf-pill">🕒 {now_str} IST</span>'
+
+    badges_html = "".join(p for p in (mode_pill, rs_pill, feed_pill, time_pill) if p)
+    st.markdown(
+        f'<div class="qf-topbar">'
+        f'<div>'
+        f'<div class="qf-title">Q-Trend Filter</div>'
+        f'<div class="qf-subtitle">Multi-Asset Quad Trend Scanner v2.0 · ST / RSI / OBV / RS · Spot &amp; Options</div>'
+        f'</div>'
+        f'<div class="qf-badges">{badges_html}</div>'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
+
+
+# =====================================================================
+# DEFAULT Q-TREND SCANNER SETTINGS (Matches Q-Trend.txt v2.0)
+# =====================================================================
+DEFAULT_FILTERS: Dict[str, Any] = {
+    "search": "",
+    "scan_tf": "5",
+    "htf_tf": "60",
+    "group_sel": "High Alpha 1",
+    "sort_by": "Percentage",
+    "bo_period": "PD",
+    "bo_candle_size": 0.25,
+    "cr_back_days": 0,
+    "st_cr_back_days": 0,
+    # Filter Settings
+    "hl_st_cr": False,
+    "use_st_flt": False,
+    "use_rsi_flt": False,
+    "rsi_min": 60.0,
+    "rsi_max": 70.0,
+    "use_time_flt": False,
+    "time_start": 1430,
+    "time_end": 1530,
+    "use_ltp_flt": True,
+    "ltp_flt_val": 1000.0,
+    # Design / Columns
+    "show_vt": False,
+    "show_stock_tb": True,
+    "show_idx_tb": False,
+    "show_ltp": True,
+    "show_pct_col": True,
+    "show_rsi_col": True,
+    "show_obv_col": True,
+    "show_st_cr_col": True,
+    "show_TZero": True,
+    "show_bo_col": True,
+    "time_rows_filled": False,
+    # Options-only
+    "layout": "↔️ Split",
+    "min_strike": "1000",
+    "max_lot": "300",
+    "chk_tv": True,
+    "chk_tp": False,
+    "chk_broker": False,
+}
+
+
+def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]:
+    """Docked right sidebar containing all Q-Trend Scanner v2.0 filters & columns."""
+    if "qt_filters" not in st.session_state:
+        st.session_state["qt_filters"] = dict(DEFAULT_FILTERS)
+    sf = st.session_state["qt_filters"]
+
+    with st.container(key="right_filter_sidebar"):
+        dh_arrow, dh_title, dh_reset = st.columns([0.55, 2.15, 0.75], vertical_alignment="center")
+        with dh_arrow:
+            st.html(
+                '<label for="qf-filter-toggle-cb" class="qf-sidebar-arrow-btn" '
+                'title="Collapse Filters sidebar"><span class="qf-material-icon">'
+                'keyboard_double_arrow_right</span></label>'
+            )
+        dh_title.markdown('<div style="font-size:1.1rem;font-weight:700;white-space:nowrap;">🎛️ Scanner Filters</div>', unsafe_allow_html=True)
+        if dh_reset.button("↺", key="qt_reset_filters_btn", help="Reset filters", width="stretch"):
+            st.session_state["qt_filters"] = dict(DEFAULT_FILTERS)
+            for k in list(st.session_state.keys()):
+                if k.startswith("qtw_"):
+                    st.session_state.pop(k, None)
+            st.rerun()
+
+        st.markdown("---")
+        search = st.text_input(
+            "🔍 Search",
+            value=sf["search"],
+            placeholder="Symbol...",
+            key="qtw_search",
+        )
+
+        if show_options_controls:
+            layout_opts = ["↔️ Split", "📈 CE Max", "📉 PE Max"]
+            layout_view = st.radio(
+                "Layout",
+                options=layout_opts,
+                index=layout_opts.index(sf["layout"]) if sf.get("layout") in layout_opts else 0,
+                key="qtw_layout",
+            )
+            st.caption("Options Filters")
+            om1, om2 = st.columns(2)
+            min_strike = om1.text_input("Min Strike", value=str(sf.get("min_strike", "1000")), key="qtw_min_strike")
+            max_lot = om2.text_input("📦 Max Lot", value=str(sf.get("max_lot", "300")), key="qtw_max_lot")
+        else:
+            layout_view = sf.get("layout", "↔️ Split")
+            min_strike = str(sf.get("min_strike", "1000"))
+            max_lot = str(sf.get("max_lot", "300"))
+
+        st.caption("Scan Settings")
+        g_list = list(STOCK_GROUPS.keys()) + ["All Groups"]
+        group_sel = st.selectbox(
+            "Stock Group",
+            options=g_list,
+            index=g_list.index(sf["group_sel"]) if sf["group_sel"] in g_list else 0,
+            key="qtw_group",
+        )
+        c1, c2 = st.columns(2)
+        scan_tf = c1.selectbox(
+            "Scan TF",
+            options=SCAN_TF_OPTIONS,
+            index=SCAN_TF_OPTIONS.index(sf["scan_tf"]) if sf["scan_tf"] in SCAN_TF_OPTIONS else 0,
+            key="qtw_tf",
+        )
+        sort_by = c2.selectbox(
+            "Sort By",
+            options=SORT_OPTIONS,
+            index=SORT_OPTIONS.index(sf["sort_by"]) if sf["sort_by"] in SORT_OPTIONS else 0,
+            key="qtw_sort",
+        )
+        b1, b2 = st.columns(2)
+        bo_period = b1.selectbox(
+            "BO High/Low",
+            options=PERIOD_OPTIONS,
+            index=PERIOD_OPTIONS.index(sf["bo_period"]) if sf["bo_period"] in PERIOD_OPTIONS else 0,
+            key="qtw_bo_p",
+        )
+        bo_candle_size = b2.number_input(
+            "BO Body (%)",
+            min_value=0.0, max_value=20.0, value=float(sf["bo_candle_size"]),
+            step=0.05, format="%.2f",
+            key="qtw_bo_sz",
+        )
+        bd1, bd2 = st.columns(2)
+        cr_back_days = bd1.number_input(
+            "T-Zero Back",
+            min_value=0, max_value=28, value=int(sf["cr_back_days"]),
+            step=1,
+            help="Previous trading days for T-Zero column (0 = Today).",
+            key="qtw_tz_bd",
+        )
+        st_cr_back_days = bd2.number_input(
+            "DX-Trend Back",
+            min_value=0, max_value=28, value=int(sf["st_cr_back_days"]),
+            step=1,
+            help="Previous trading days for DX-Trend column (0 = Today).",
+            key="qtw_dx_bd",
+        )
+
+        st.markdown("---")
+        st.caption("Filter Settings")
+        hl_st_cr = st.checkbox(
+            "Recent Time Highlight (DX-Trend)",
+            value=bool(sf["hl_st_cr"]),
+            help="ON = Yellow highlight recent DX-Trend time; OFF = T-Zero time (5m ≤ 15m, 15m ≤ 30m).",
+            key="qtw_hl_dx",
+        )
+        use_st_flt = st.checkbox(
+            "Show Only +/- DX-Trend",
+            value=bool(sf["use_st_flt"]),
+            help="Only show symbols where price is above both Supertrends or below both Supertrends.",
+            key="qtw_st_flt",
+        )
+
+        if not show_options_controls:
+            lt1, lt2 = st.columns([1.0, 1.1], vertical_alignment="center")
+            use_ltp_flt = lt1.checkbox("LTP Abv", value=bool(sf["use_ltp_flt"]), key="qtw_flt_ltp")
+            ltp_flt_val = lt2.number_input(
+                "Min LTP", value=float(sf["ltp_flt_val"]), step=50.0,
+                label_visibility="collapsed", key="qtw_ltp_val",
+            )
+        else:
+            use_ltp_flt = bool(sf["use_ltp_flt"])
+            ltp_flt_val = float(sf["ltp_flt_val"])
+
+        use_rsi_flt = st.checkbox(
+            "RSI B/w (Purple Highlight)",
+            value=bool(sf["use_rsi_flt"]),
+            key="qtw_use_rsi",
+        )
+        r1, r2 = st.columns(2)
+        rsi_min = r1.number_input("RSI Min", value=float(sf["rsi_min"]), step=1.0, key="qtw_rsi_min")
+        rsi_max = r2.number_input("RSI Max", value=float(sf["rsi_max"]), step=1.0, key="qtw_rsi_max")
+
+        use_time_flt = st.checkbox(
+            "T-Zero Time Range (HHMM)",
+            value=bool(sf["use_time_flt"]),
+            key="qtw_use_time",
+        )
+        tm1, tm2 = st.columns(2)
+        time_start = tm1.number_input("Start", min_value=0, max_value=2359, value=int(sf["time_start"]), step=5, key="qtw_t_start")
+        time_end = tm2.number_input("End", min_value=0, max_value=2359, value=int(sf["time_end"]), step=5, key="qtw_t_end")
+
+        st.markdown("---")
+        st.caption("Table Display")
+        if not show_options_controls:
+            d1, d2 = st.columns(2)
+            show_stock_tb = d1.checkbox("Stocks Table", value=bool(sf["show_stock_tb"]), key="qtw_tb_stock")
+            show_idx_tb = d2.checkbox("Indices Table", value=bool(sf["show_idx_tb"]), key="qtw_tb_idx")
+            vt1, vt2 = st.columns([1.2, 0.9], vertical_alignment="center")
+            show_vt = vt1.checkbox("Value Table (HTF)", value=bool(sf["show_vt"]), key="qtw_show_vt")
+            htf_tf = vt2.selectbox(
+                "HTF", options=HTF_OPTIONS,
+                index=HTF_OPTIONS.index(sf["htf_tf"]) if sf["htf_tf"] in HTF_OPTIONS else 2,
+                label_visibility="collapsed", key="qtw_htf",
+            )
+        else:
+            show_stock_tb = bool(sf["show_stock_tb"])
+            show_idx_tb = bool(sf["show_idx_tb"])
+            show_vt = bool(sf["show_vt"])
+            htf_tf = str(sf["htf_tf"])
+
+        c_a, c_b = st.columns(2)
+        show_ltp = c_a.checkbox("Show LTP", value=bool(sf["show_ltp"]), key="qtw_ltp")
+        show_pct_col = c_b.checkbox("Show % CHG", value=bool(sf["show_pct_col"]), key="qtw_pct")
+        c_c, c_d = st.columns(2)
+        show_rsi_col = c_c.checkbox("Show RSI", value=bool(sf["show_rsi_col"]), key="qtw_rsi")
+        show_obv_col = c_d.checkbox("Show OBV", value=bool(sf["show_obv_col"]), key="qtw_obv")
+        c_e, c_f = st.columns(2)
+        show_st_cr_col = c_e.checkbox("Show DX-Trend", value=bool(sf["show_st_cr_col"]), key="qtw_dx")
+        show_TZero = c_f.checkbox("Show T-Zero", value=bool(sf["show_TZero"]), key="qtw_tz")
+        c_g, c_h = st.columns(2)
+        show_bo_col = c_g.checkbox("Show BO", value=bool(sf["show_bo_col"]), key="qtw_bo")
+        time_rows_filled = c_h.checkbox(
+            "Fill Time Bg",
+            value=bool(sf["time_rows_filled"]),
+            help="ON = Color all rows in DX-Trend / T-Zero / BO columns; OFF = Only rows with visible timestamp.",
+            key="qtw_fill",
+        )
+
+        if show_options_controls:
+            st.caption("F&O Scrip Columns")
+            sc1, sc2, sc3 = st.columns(3)
+            chk_tv = sc1.checkbox("TV", value=bool(sf["chk_tv"]), key="qtw_tv")
+            chk_tp = sc2.checkbox("TP", value=bool(sf["chk_tp"]), key="qtw_tp")
+            chk_broker = sc3.checkbox("Broker", value=bool(sf["chk_broker"]), key="qtw_broker")
+        else:
+            chk_tv = bool(sf["chk_tv"])
+            chk_tp = bool(sf["chk_tp"])
+            chk_broker = bool(sf["chk_broker"])
+
+        st.session_state["qt_filters"] = {
+            "search": search,
+            "scan_tf": scan_tf,
+            "htf_tf": htf_tf,
+            "group_sel": group_sel,
+            "sort_by": sort_by,
+            "bo_period": bo_period,
+            "bo_candle_size": float(bo_candle_size),
+            "cr_back_days": int(cr_back_days),
+            "st_cr_back_days": int(st_cr_back_days),
+            "hl_st_cr": hl_st_cr,
+            "use_st_flt": use_st_flt,
+            "use_rsi_flt": use_rsi_flt,
+            "rsi_min": float(rsi_min),
+            "rsi_max": float(rsi_max),
+            "use_time_flt": use_time_flt,
+            "time_start": int(time_start),
+            "time_end": int(time_end),
+            "use_ltp_flt": use_ltp_flt,
+            "ltp_flt_val": float(ltp_flt_val),
+            "show_vt": show_vt,
+            "show_stock_tb": show_stock_tb,
+            "show_idx_tb": show_idx_tb,
+            "show_ltp": show_ltp,
+            "show_pct_col": show_pct_col,
+            "show_rsi_col": show_rsi_col,
+            "show_obv_col": show_obv_col,
+            "show_st_cr_col": show_st_cr_col,
+            "show_TZero": show_TZero,
+            "show_bo_col": show_bo_col,
+            "time_rows_filled": time_rows_filled,
+            "layout": layout_view,
+            "min_strike": min_strike,
+            "max_lot": max_lot,
+            "chk_tv": chk_tv,
+            "chk_tp": chk_tp,
+            "chk_broker": chk_broker,
+        }
+
+    st.html(
+        '<input type="checkbox" id="qf-filter-toggle-cb" '
+        'style="position:fixed;opacity:0;pointer-events:none;width:0;height:0;" />'
+        '<label for="qf-filter-toggle-cb" class="qf-sidebar-arrow-btn qf-filter-expand-btn" '
+        'title="Open Filters sidebar"><span class="qf-material-icon">'
+        'keyboard_double_arrow_left</span></label>'
+    )
+    return st.session_state["qt_filters"]
+
+
+# =====================================================================
+# TABLE STYLING, VALUE TABLE & KPIs
+# =====================================================================
+def _build_display_frame(df_raw: pd.DataFrame, sf: Dict[str, Any], include_fo_cols: bool = False):
+    if df_raw.empty:
+        return pd.DataFrame(), pd.DataFrame(), {}
+
+    df = df_raw[df_raw["HasData"] == True].copy()  # noqa: E712
+    if df.empty:
+        return pd.DataFrame(), pd.DataFrame(), {}
+
+    if sf["search"].strip():
+        q = sf["search"].strip().lower()
+        df = df[df["Symbol"].astype(str).str.lower().str.contains(q, regex=False)]
+    if sf["use_ltp_flt"]:
+        df = df[df["LTP"] > float(sf["ltp_flt_val"])]
+    if sf["use_st_flt"]:
+        df = df[df["st_state"] != 0]
+    if sf["use_time_flt"]:
+        t_start = int(sf["time_start"])
+        t_end = int(sf["time_end"])
+        def _in_range(ms: int) -> bool:
+            if not ms or ms <= 0:
+                return False
+            dt = datetime.fromtimestamp(ms / 1000.0, tz=get_ist_now().tzinfo)
+            hhmm = dt.hour * 100 + dt.minute
+            return t_start <= hhmm <= t_end
+        df = df[df["tzero_time_ms"].apply(_in_range)]
+
+    if include_fo_cols:
+        ms_raw = str(sf.get("min_strike", "")).strip()
+        if ms_raw and "StrikePrice" in df.columns:
+            try:
+                df = df[df["StrikePrice"] >= float(ms_raw)]
+            except ValueError:
+                pass
+        ml_raw = str(sf.get("max_lot", "")).strip()
+        if ml_raw and "Lot Size" in df.columns:
+            try:
+                df = df[df["Lot Size"] <= float(ml_raw)]
+            except ValueError:
+                pass
+
+    df = sort_scanner_df(df, sf["sort_by"])
+    df.index = range(1, len(df) + 1)
+    df.index.name = "Sr."
+
+    dx_col = f"DX-Trend ({sf['st_cr_back_days']})" if sf["st_cr_back_days"] > 0 else "DX-Trend"
+    tz_col = f"T-Zero ({sf['cr_back_days']})" if sf["cr_back_days"] > 0 else "T-Zero"
+    bo_col = f"BO: {sf['bo_period']}"
+
+    disp = pd.DataFrame(index=df.index)
+    disp["Symbol"] = df["Symbol"]
+    if include_fo_cols:
+        for col in ("StrikePrice", "Lot Size"):
+            if col in df.columns:
+                disp[col] = df[col]
+    if sf["show_ltp"]:
+        disp["LTP"] = df["LTP"]
+    if sf["show_pct_col"]:
+        disp["% CHG"] = df["% CHG"]
+    if sf["show_rsi_col"]:
+        disp["RSI"] = df["RSI"]
+    if sf["show_obv_col"]:
+        disp["OBV"] = df["OBV"]
+    if sf["show_st_cr_col"]:
+        disp[dx_col] = df["DX-Trend"]
+    if sf["show_TZero"]:
+        disp[tz_col] = df["T-Zero"]
+    if sf["show_bo_col"]:
+        disp[bo_col] = df["BO"]
+
+    if include_fo_cols:
+        if sf["chk_tv"] and "Tradingview Scrip" in df.columns:
+            disp["Tradingview Scrip"] = df["Tradingview Scrip"]
+        if sf["chk_tp"] and "Trade Point Scrip" in df.columns:
+            disp["Trade Point Scrip"] = df["Trade Point Scrip"]
+        if sf["chk_broker"] and "Broker Scrip" in df.columns:
+            disp["Broker Scrip"] = df["Broker Scrip"]
+
+    col_map = {"dx_col": dx_col, "tz_col": tz_col, "bo_col": bo_col}
+    return disp, df, col_map
+
+
+def _render_styled_table(
+    title: str, df_raw: pd.DataFrame, sf: Dict[str, Any], key_prefix: str, include_fo_cols: bool = False
+) -> None:
+    disp, meta_df, col_map = _build_display_frame(df_raw, sf, include_fo_cols=include_fo_cols)
+    ts = get_ist_now().strftime("%Y-%m-%d_%H-%M-%S")
+    fname = f"{key_prefix}_{ts}.csv"
+    csv_bytes = disp.to_csv(index=True).encode("utf-8") if not disp.empty else b""
+
+    if key_prefix == "qt_fo_ce":
+        hdr_cls, pill_cls = "qf-section-hdr qf-section-hdr-ce", "qf-count-pill qf-count-pill-ce"
+    elif key_prefix == "qt_fo_pe":
+        hdr_cls, pill_cls = "qf-section-hdr qf-section-hdr-pe", "qf-count-pill qf-count-pill-pe"
+    else:
+        hdr_cls, pill_cls = "qf-section-hdr qf-section-hdr-spot", "qf-count-pill qf-count-pill-spot"
+
+    with st.container(horizontal=True, vertical_alignment="center", gap="small", key=f"hdr_row_{key_prefix}"):
+        st.markdown(
+            f'<div class="{hdr_cls}"><span>{title}</span>'
+            f'<span class="{pill_cls}">{len(disp)} rows</span></div>',
+            unsafe_allow_html=True,
+            width="stretch",
+        )
+        st.download_button(
+            "📥 CSV",
+            data=csv_bytes,
+            file_name=fname,
+            mime="text/csv",
+            key=f"dl_{key_prefix}",
+            disabled=disp.empty,
+            help=f"Download as {fname}",
+        )
+
+    if disp.empty:
+        st.info("No matching symbols for the current filters.")
+        return
+
+    def _style_fn(data: pd.DataFrame) -> pd.DataFrame:
+        styles = pd.DataFrame("", index=data.index, columns=data.columns)
+        t = THEME
+        recent_key = "dx_recent" if sf["hl_st_cr"] else "tzero_recent"
+        fill_all = bool(sf["time_rows_filled"])
+
+        for idx in data.index:
+            is_rec = bool(meta_df.loc[idx, recent_key])
+            if is_rec:
+                styles.loc[idx, "Symbol"] = f"background-color: {t['yellow_bg']};"
+                if "% CHG" in data.columns:
+                    styles.loc[idx, "% CHG"] = f"background-color: {t['yellow_bg']};"
+            elif "% CHG" in data.columns:
+                val = float(meta_df.loc[idx, "% CHG"])
+                if val > 0:
+                    styles.loc[idx, "% CHG"] = f"background-color: {t['green_bg']};"
+                elif val < 0:
+                    styles.loc[idx, "% CHG"] = f"background-color: {t['red_bg']};"
+
+            if "RSI" in data.columns:
+                rv = float(meta_df.loc[idx, "RSI"])
+                if sf["use_rsi_flt"] and float(sf["rsi_min"]) <= rv <= float(sf["rsi_max"]):
+                    styles.loc[idx, "RSI"] = f"background-color: {t['purple_bg']};"
+                elif rv > 50.0:
+                    styles.loc[idx, "RSI"] = f"background-color: {t['green_bg']};"
+                else:
+                    styles.loc[idx, "RSI"] = f"background-color: {t['red_bg']};"
+
+            if "OBV" in data.columns:
+                if bool(meta_df.loc[idx, "has_vol"]):
+                    obv_f = float(meta_df.loc[idx, "obv_flag"])
+                    styles.loc[idx, "OBV"] = f"background-color: {t['green_bg'] if obv_f > 0 else t['red_bg']};"
+
+            dx_col = col_map["dx_col"]
+            if dx_col in data.columns:
+                d_txt = str(data.loc[idx, dx_col])
+                d_dir = int(meta_df.loc[idx, "dx_dir"])
+                if fill_all or d_txt != "":
+                    bg = t["green_bg"] if d_dir == 1 else (t["red_bg"] if d_dir == -1 else t["gray_bg"])
+                    styles.loc[idx, dx_col] = f"background-color: {bg};"
+
+            tz_col = col_map["tz_col"]
+            if tz_col in data.columns:
+                tz_txt = str(data.loc[idx, tz_col])
+                sig = int(meta_df.loc[idx, "sig"])
+                if fill_all or tz_txt != "":
+                    bg = t["green_bg"] if sig == 1 else (t["red_bg"] if sig == -1 else t["gray_bg"])
+                    styles.loc[idx, tz_col] = f"background-color: {bg};"
+
+            bo_col = col_map["bo_col"]
+            if bo_col in data.columns:
+                bo_txt = str(data.loc[idx, bo_col])
+                b_dir = int(meta_df.loc[idx, "bo_dir"])
+                if fill_all or bo_txt != "":
+                    bg = t["green_bg"] if b_dir == 1 else (t["red_bg"] if b_dir == -1 else t["gray_bg"])
+                    styles.loc[idx, bo_col] = f"background-color: {bg};"
+
+        return styles
+
+    fmt: Dict[str, str] = {"LTP": "{:.2f}", "% CHG": "{:+.2f}%", "RSI": "{:.2f}"}
+    if "StrikePrice" in disp.columns:
+        fmt["StrikePrice"] = "{:.2f}"
+    if "Lot Size" in disp.columns:
+        fmt["Lot Size"] = "{:d}"
+
+    height = min(900, max(180, 38 + len(disp) * 35))
+    st.dataframe(
+        disp.style.set_properties(**{"font-weight": "600", "text-align": "center"}).apply(_style_fn, axis=None).format(fmt),
+        width="stretch",
+        height=height,
+    )
+
+
+def _render_kpis(df_raw: pd.DataFrame, sf: Dict[str, Any], scope_label: Optional[str] = None) -> None:
+    df = df_raw[df_raw["HasData"] == True].copy() if not df_raw.empty else pd.DataFrame()  # noqa: E712
+    total = len(df)
+    st_bull = int((df["st_state"] == 1).sum()) if total else 0
+    st_bear = int((df["st_state"] == -1).sum()) if total else 0
+    tz_bull = int((df["sig"] == 1).sum()) if total else 0
+    tz_bear = int((df["sig"] == -1).sum()) if total else 0
+    bo_up = int((df["bo_dir"] == 1).sum()) if total else 0
+    bo_dn = int((df["bo_dir"] == -1).sum()) if total else 0
+
+    top_str, top_sub = "—", "No data"
+    if total:
+        top_row = df.loc[df["% CHG"].idxmax()]
+        top_str = str(top_row["Symbol"])
+        top_sub = f"{top_row['% CHG']:+.2f}%"
+
+    chips = [
+        f"Group: {scope_label or sf['group_sel']}",
+        f"TF: {sf['scan_tf']}",
+        f"BO: {sf['bo_period']} ({sf['bo_candle_size']:.2f}%)",
+        f"Sort: {sf['sort_by']}",
+    ]
+    if sf["use_ltp_flt"]:
+        chips.append(f"LTP > {sf['ltp_flt_val']:.0f}")
+    if sf["use_st_flt"]:
+        chips.append("+/- DX-Trend Only")
+    if sf["use_rsi_flt"]:
+        chips.append(f"RSI {sf['rsi_min']:.0f}–{sf['rsi_max']:.0f}")
+    if sf["use_time_flt"]:
+        chips.append(f"T-Zero {sf['time_start']}–{sf['time_end']}")
+    st.markdown(
+        '<div class="qf-active-bar">' + "".join(f'<span class="qf-chip">{c}</span>' for c in chips) + "</div>",
+        unsafe_allow_html=True,
+    )
+    st.markdown(f"""
+<div class="qf-kpi-grid">
+    <div class="qf-kpi-card">
+        <div class="qf-kpi-label">Scanned Symbols</div>
+        <div class="qf-kpi-value">{total}</div>
+        <div class="qf-kpi-sub">with valid data</div>
+    </div>
+    <div class="qf-kpi-card">
+        <div class="qf-kpi-label">DX-Trend (Both ST)</div>
+        <div class="qf-kpi-value"><span style="color:{THEME['kpi_green']};">{st_bull}</span> / <span style="color:{THEME['kpi_red']};">{st_bear}</span></div>
+        <div class="qf-kpi-sub">Bull / Bear</div>
+    </div>
+    <div class="qf-kpi-card">
+        <div class="qf-kpi-label">T-Zero Aligned (4/4)</div>
+        <div class="qf-kpi-value"><span style="color:{THEME['kpi_green']};">{tz_bull}</span> / <span style="color:{THEME['kpi_red']};">{tz_bear}</span></div>
+        <div class="qf-kpi-sub">ST · RSI · OBV · RS</div>
+    </div>
+    <div class="qf-kpi-card">
+        <div class="qf-kpi-label">BO Up / BO Down</div>
+        <div class="qf-kpi-value"><span style="color:{THEME['kpi_green']};">{bo_up}</span> / <span style="color:{THEME['kpi_red']};">{bo_dn}</span></div>
+        <div class="qf-kpi-sub">{sf['bo_period']} High/Low</div>
+    </div>
+    <div class="qf-kpi-card">
+        <div class="qf-kpi-label">Top Mover</div>
+        <div class="qf-kpi-value" style="font-size:1.1rem;">{top_str}</div>
+        <div class="qf-kpi-sub" style="color:{THEME['kpi_green']};font-weight:700;">{top_sub}</div>
+    </div>
+</div>
+""", unsafe_allow_html=True)
+
+
+def _render_value_table(
+    stock_insts: List[Dict[str, str]],
+    sf: Dict[str, Any],
+    api_provider: str,
+    access_token: str,
+    bench_inst: Optional[Dict[str, str]],
+    df_bench_scan: Optional[pd.DataFrame],
+) -> None:
+    """Part 1 Q-Trend Value Table comparing Chart TF vs HTF (ST, RSI, OBV, RS / NIFTY)."""
+    if not stock_insts:
+        return
+    syms = [i["symbol"] for i in stock_insts]
+    sel_sym = st.selectbox("Value Table Symbol", options=syms, key="qt_vt_sym")
+    sel_inst = next((i for i in stock_insts if i["symbol"] == sel_sym), None)
+    if not sel_inst:
+        return
+
+    loaded_c = st.session_state.get("_candles_stocks", {})
+    df_chart = loaded_c.get(sel_sym)
+    if df_chart is None or df_chart.empty:
+        st.caption("Load candles for this symbol to view the Part 1 Q-Trend Value Table.")
+        return
+
+    htf = sf["htf_tf"]
+    df_htf = None
+    df_bench_htf = None
+    if access_token:
+        htf_key = (sel_sym, api_provider, htf)
+        htf_cache = st.session_state.setdefault("_vt_htf_cache", {})
+        if htf_key not in htf_cache:
+            if api_provider == "Upstox":
+                htf_cache[htf_key] = fetch_candles_upstox(sel_inst["upstox_key"], access_token, scan_tf=htf)
+            else:
+                htf_cache[htf_key] = fetch_candles_definedge(sel_inst["definedge_key"], access_token, scan_tf=htf)
+        df_htf = htf_cache.get(htf_key)
+
+        if bench_inst:
+            b_htf_key = ("NIFTY", api_provider, htf)
+            if b_htf_key not in htf_cache:
+                if api_provider == "Upstox":
+                    htf_cache[b_htf_key] = fetch_candles_upstox(bench_inst["upstox_key"], access_token, scan_tf=htf)
+                else:
+                    htf_cache[b_htf_key] = fetch_candles_definedge(bench_inst["definedge_key"], access_token, scan_tf=htf)
+            df_bench_htf = htf_cache.get(b_htf_key)
+
+    vt = compute_value_table_metrics(df_chart, df_htf, df_bench_scan, df_bench_htf)
+    ch, ht = vt["chart"], vt["htf"]
+    t = THEME
+
+    def _st_bg(info: Dict[str, Any]) -> str:
+        if not info.get("ok"):
+            return t["gray_bg"]
+        return t["green_bg"] if info["st_state"] == 1 else (t["red_bg"] if info["st_state"] == -1 else t["gray_bg"])
+
+    def _b_bg(info: Dict[str, Any], flag_key: str) -> str:
+        if not info.get("ok"):
+            return t["gray_bg"]
+        return t["green_bg"] if info.get(flag_key) else t["red_bg"]
+
+    def _txt(info: Dict[str, Any], k: str) -> str:
+        return str(info.get(k, "—")) if info.get("ok") else "—"
+
+    st.markdown(f"""
+<table class="qf-vt-table">
+    <thead>
+        <tr>
+            <th>{sel_sym} Metric</th>
+            <th>Chart ({sf['scan_tf']})</th>
+            <th>HTF ({htf})</th>
+        </tr>
+    </thead>
+    <tbody>
+        <tr>
+            <td>ST (10,3 / 10,1)</td>
+            <td style="background:{_st_bg(ch)};">{_txt(ch, 'st_text')}</td>
+            <td style="background:{_st_bg(ht)};">{_txt(ht, 'st_text')}</td>
+        </tr>
+        <tr>
+            <td>RSI (21)</td>
+            <td style="background:{_b_bg(ch, 'rsi_bull')};">{_txt(ch, 'rsi_text')}</td>
+            <td style="background:{_b_bg(ht, 'rsi_bull')};">{_txt(ht, 'rsi_text')}</td>
+        </tr>
+        <tr>
+            <td>OBV vs SMA(50)</td>
+            <td style="background:{_b_bg(ch, 'obv_bull')};">{_txt(ch, 'obv_text')}</td>
+            <td style="background:{_b_bg(ht, 'obv_bull')};">{_txt(ht, 'obv_text')}</td>
+        </tr>
+        <tr>
+            <td>RS / NIFTY</td>
+            <td style="background:{_b_bg(ch, 'rs_bull')};">{_txt(ch, 'rs_text')}</td>
+            <td style="background:{_b_bg(ht, 'rs_bull')};">{_txt(ht, 'rs_text')}</td>
+        </tr>
+    </tbody>
+</table>
+""", unsafe_allow_html=True)
+
+
+# =====================================================================
+# SCAN RUNNERS
+# =====================================================================
+def _get_group_symbols(group_sel: str) -> List[str]:
+    if group_sel == "All Groups":
+        seen = set()
+        out = []
+        for syms in STOCK_GROUPS.values():
+            for s in syms:
+                if s not in seen:
+                    out.append(s)
+                    seen.add(s)
+        return out
+    return STOCK_GROUPS.get(group_sel, [])
+
+
+def _get_all_fo_stock_symbols(fo_df: pd.DataFrame) -> List[str]:
+    if fo_df.empty or "underlying_symbol" not in fo_df.columns:
+        return []
+    syms = fo_df["underlying_symbol"].dropna().astype(str).str.upper().str.strip().unique().tolist()
+    return sorted(syms)
+
+
+def _ensure_benchmark_candles(
+    bench_inst: Optional[Dict[str, str]],
+    api_provider: str,
+    access_token: str,
+    scan_tf: str,
+    bo_period: str,
+    max_back_days: int,
+    force_fetch: bool = False,
+) -> Optional[pd.DataFrame]:
+    if not bench_inst or not access_token:
+        return None
+    ctx = (api_provider, scan_tf, bo_period, int(max_back_days))
+    if force_fetch or st.session_state.get("_bench_ctx") != ctx:
+        if api_provider == "Upstox":
+            df_b = fetch_candles_upstox(
+                bench_inst["upstox_key"], access_token,
+                scan_tf=scan_tf, bo_mode=bo_period, max_back_days=max_back_days,
+            )
+        else:
+            df_b = fetch_candles_definedge(
+                bench_inst["definedge_key"], access_token,
+                scan_tf=scan_tf, bo_mode=bo_period, max_back_days=max_back_days,
+            )
+        st.session_state["_bench_ctx"] = ctx
+        st.session_state["_bench_df"] = df_b
+    return st.session_state.get("_bench_df")
+
+
+def run_equity_index_scan(
+    instruments: List[Dict[str, str]],
+    sf: Dict[str, Any],
+    api_provider: str,
+    access_token: str,
+    ws_creds: Optional[Dict[str, str]],
+    use_candles: bool,
+    cm_ohlc_map: Dict[str, Dict[str, float]],
+    df_bench: Optional[pd.DataFrame],
+    fetch_live: bool,
+    cache_label: str,
+    auto_fetch_candles: bool = True,
+) -> pd.DataFrame:
+    if not instruments:
+        return pd.DataFrame()
+
+    key_field = "upstox_key" if api_provider == "Upstox" else "definedge_key"
+    all_keys = [i[key_field] for i in instruments]
+    max_bd = max(int(sf["cr_back_days"]), int(sf["st_cr_back_days"]))
+
+    ltp_map: Dict[str, float] = {}
+    if access_token:
+        snap_key = f"_ltp_snap_{cache_label}"
+        cached = st.session_state.get(snap_key, {})
+        has_all_keys = isinstance(cached, dict) and all(k in cached for k in all_keys)
+        if fetch_live or not has_all_keys:
+            fetched = fetch_ltp(all_keys, access_token, provider=api_provider, ws_creds=ws_creds)
+            if fetched:
+                save_ltp_cache(fetched)
+                merged = dict(cached) if isinstance(cached, dict) else {}
+                merged.update(fetched)
+                st.session_state[snap_key] = merged
+                ltp_map = merged
+            else:
+                ltp_map = cached or load_ltp_cache()
+                if not ltp_map:
+                    st.warning(f"⚠️ Live LTP fetch from {api_provider} returned no data. Using latest candle close / Bhavcopy price.")
+        else:
+            ltp_map = cached
+    else:
+        ltp_map = load_ltp_cache()
+
+    c_ctx = (cache_label, api_provider, sf["scan_tf"], sf["bo_period"], max_bd)
+    c_store_key = f"_candles_{cache_label}"
+    c_ctx_key = f"_cctx_{cache_label}"
+    if st.session_state.get(c_ctx_key) != c_ctx:
+        st.session_state[c_store_key] = {}
+        st.session_state[c_ctx_key] = c_ctx
+
+    candle_map: Dict[str, pd.DataFrame] = dict(st.session_state.get(c_store_key, {}))
+    if use_candles and access_token and auto_fetch_candles:
+        missing_insts = [i for i in instruments if i["symbol"] not in candle_map]
+        if fetch_live and len(instruments) <= 60:
+            target_insts = instruments
+        elif missing_insts:
+            if sf.get("use_ltp_flt"):
+                min_l = float(sf.get("ltp_flt_val", 0.0))
+                filtered_missing = [i for i in missing_insts if ltp_map.get(i[key_field], 0.0) > min_l]
+                if filtered_missing:
+                    missing_insts = filtered_missing
+            target_insts = missing_insts[:60]
+        else:
+            target_insts = []
+
+        if target_insts:
+            with st.spinner(f"Fetching OHLCV candles for {len(target_insts)} {cache_label}..."):
+                fetched_c = fetch_candles_batch(
+                    target_insts, access_token, provider=api_provider,
+                    scan_tf=sf["scan_tf"], bo_mode=sf["bo_period"], max_back_days=max_bd,
+                )
+            if fetched_c:
+                candle_map.update(fetched_c)
+                st.session_state[c_store_key] = candle_map
+
+    rows = []
+    for inst in instruments:
+        sym = inst["symbol"]
+        nse_sym = inst["nse_symbol"]
+        live_p = ltp_map.get(inst[key_field], 0.0)
+        df_c = candle_map.get(sym)
+
+        if df_c is not None and not df_c.empty:
+            row = analyze_symbol_from_candles(
+                symbol=sym,
+                df_candles=df_c,
+                df_bench=df_bench,
+                scan_tf=sf["scan_tf"],
+                bo_period=sf["bo_period"],
+                bo_candle_size=float(sf["bo_candle_size"]),
+                cr_back_days=int(sf["cr_back_days"]),
+                st_cr_back_days=int(sf["st_cr_back_days"]),
+                live_ltp=live_p if live_p > 0 else None,
+            )
+        else:
+            ohlc = cm_ohlc_map.get(nse_sym.upper()) or cm_ohlc_map.get(sym.upper())
+            if ohlc:
+                fallback_ltp = live_p if live_p > 0 else ohlc.get("last_price", ohlc["cur_close"])
+                row = analyze_symbol_from_ohlc(
+                    symbol=sym,
+                    ltp=fallback_ltp,
+                    prev_day_close=ohlc.get("prev_day_close"),
+                    bo_prev_h=ohlc.get("bo_prev_h"),
+                    bo_prev_l=ohlc.get("bo_prev_l"),
+                )
+            else:
+                row = {"Symbol": sym, "HasData": False}
+        rows.append(row)
+
+    return pd.DataFrame(rows)
+
+
+def run_fo_qtrend_scan(
+    df_fo: pd.DataFrame,
+    sf: Dict[str, Any],
+    api_provider: str,
+    access_token: str,
+    ws_creds: Optional[Dict[str, str]],
+    use_candles: bool,
+    df_bench: Optional[pd.DataFrame],
+    fetch_live: bool,
+    auto_fetch_candles: bool = True,
+) -> pd.DataFrame:
+    if df_fo.empty:
+        return pd.DataFrame()
+
+    key_field = "upstox_key" if api_provider == "Upstox" else "definedge_key"
+    all_keys = df_fo[key_field].dropna().unique().tolist()
+    max_bd = max(int(sf["cr_back_days"]), int(sf["st_cr_back_days"]))
+
+    ltp_map: Dict[str, float] = {}
+    if access_token:
+        cached = st.session_state.get("_ltp_snap_fo", {})
+        has_all_keys = isinstance(cached, dict) and all(k in cached for k in all_keys)
+        if fetch_live or not has_all_keys:
+            fetched = fetch_ltp(all_keys, access_token, provider=api_provider, ws_creds=ws_creds)
+            if fetched:
+                save_ltp_cache(fetched)
+                merged_ltp = dict(cached) if isinstance(cached, dict) else {}
+                merged_ltp.update(fetched)
+                st.session_state["_ltp_snap_fo"] = merged_ltp
+                ltp_map = merged_ltp
+            else:
+                ltp_map = cached or load_ltp_cache()
+                if not ltp_map:
+                    st.warning(f"⚠️ Live Option LTP fetch from {api_provider} returned no data. Using F&O Bhavcopy price.")
+        else:
+            ltp_map = cached
+    else:
+        ltp_map = load_ltp_cache()
+
+    c_ctx = (api_provider, sf["scan_tf"], sf["bo_period"], max_bd)
+    if st.session_state.get("_fo_candle_ctx") != c_ctx:
+        st.session_state["_fo_candles"] = {}
+        st.session_state["_fo_candle_ctx"] = c_ctx
+
+    fo_candle_map: Dict[str, pd.DataFrame] = dict(st.session_state.get("_fo_candles", {}))
+    if use_candles and access_token and auto_fetch_candles:
+        missing_recs = [
+            rec for rec in df_fo.to_dict("records")
+            if rec.get(key_field) and rec.get(key_field) not in fo_candle_map
+        ]
+        if missing_recs and (fetch_live or len(missing_recs) <= 60):
+            batch_recs = missing_recs[:60]
+            insts = [
+                {
+                    "symbol": rec[key_field],
+                    "upstox_key": rec["upstox_key"],
+                    "definedge_key": rec["definedge_key"],
+                }
+                for rec in batch_recs
+            ]
+            with st.spinner(f"Fetching OHLCV candles for {len(insts)} option contracts..."):
+                fetched_c = fetch_candles_batch(
+                    insts, access_token, provider=api_provider,
+                    scan_tf=sf["scan_tf"], bo_mode=sf["bo_period"], max_back_days=max_bd,
+                    max_workers=8,
+                )
+            if fetched_c:
+                fo_candle_map.update(fetched_c)
+                st.session_state["_fo_candles"] = fo_candle_map
+
+    rows = []
+    for rec in df_fo.to_dict("records"):
+        k = rec.get(key_field, "")
+        live_p = float(ltp_map.get(k, 0.0) or 0.0)
+        last_p = float(rec.get("LastPrice", 0.0) or 0.0)
+        cur_c = float(rec.get("CurClose", 0.0) or 0.0)
+        ltp = live_p if live_p > 0 else (last_p if last_p > 0 else cur_c)
+        df_c = fo_candle_map.get(k)
+
+        if df_c is not None and not df_c.empty:
+            res = analyze_symbol_from_candles(
+                symbol=str(rec["Symbol"]),
+                df_candles=df_c,
+                df_bench=df_bench,
+                scan_tf=sf["scan_tf"],
+                bo_period=sf["bo_period"],
+                bo_candle_size=float(sf["bo_candle_size"]),
+                cr_back_days=int(sf["cr_back_days"]),
+                st_cr_back_days=int(sf["st_cr_back_days"]),
+                live_ltp=live_p if live_p > 0 else None,
+            )
+        else:
+            res = analyze_symbol_from_ohlc(
+                symbol=str(rec["Symbol"]),
+                ltp=ltp,
+                prev_day_close=float(rec.get("PrevDayClose", cur_c)),
+                bo_prev_h=float(rec.get("BO_PrevHigh", np.nan)),
+                bo_prev_l=float(rec.get("BO_PrevLow", np.nan)),
+            )
+
+        res["OptionType"] = rec["OptionType"]
+        res["StrikePrice"] = float(rec["StrikePrice"])
+        res["Lot Size"] = int(rec.get("Lot Size", 0) or 0)
+        for col in ("Tradingview Scrip", "Trade Point Scrip", "Broker Scrip"):
+            if col in rec:
+                res[col] = rec[col]
+        rows.append(res)
+
+    return pd.DataFrame(rows)
+
+
+# =====================================================================
+# AUTH & SIDEBAR
+# =====================================================================
+def has_secret(key: str) -> bool:
+    try:
+        return key in st.secrets
+    except st.errors.StreamlitSecretNotFoundError:
+        return False
+
+
+def _render_manual_upload(target_key: str, label: str, widget_key: str, success_label: str, accept_multiple: bool = False) -> None:
+    session_key = f"_last_upload_{widget_key}"
+    msg_key = f"_upload_msg_{widget_key}"
+    with st.expander("Manual Upload", expanded=False):
+        if msg_key in st.session_state:
+            st.success(st.session_state.pop(msg_key))
+        uploaded = st.file_uploader(
+            label, type=["csv", "zip"], accept_multiple_files=accept_multiple, key=widget_key
+        )
+        if not uploaded:
+            st.session_state.pop(session_key, None)
+            return
+        files = uploaded if isinstance(uploaded, list) else [uploaded]
+        sig = tuple(getattr(f, "file_id", getattr(f, "name", "")) for f in files)
+        if st.session_state.get(session_key) == sig:
+            return
+        csv_bytes, csv_name = process_uploaded_files(uploaded)
+        if csv_bytes:
+            os.makedirs("data", exist_ok=True)
+            with open(FILES[target_key], "wb") as f:
+                f.write(csv_bytes)
+            if csv_name:
+                save_meta(target_key, csv_name)
+            st.session_state[session_key] = sig
+            st.session_state[msg_key] = f"{success_label} updated from {csv_name or 'uploaded file'}!"
+            st.rerun()
+
+
+is_client_view = has_secret("UPSTOX_ACCESS_TOKEN") or (
+    has_secret("DEFINEDGE_API_TOKEN") and has_secret("DEFINEDGE_API_SECRET")
+)
+
+if is_client_view:
+    if has_secret("DEFINEDGE_API_TOKEN") and has_secret("DEFINEDGE_API_SECRET"):
+        api_provider = "Definedge"
+        api_token = str(st.secrets["DEFINEDGE_API_TOKEN"]).strip()
+        api_secret = str(st.secrets["DEFINEDGE_API_SECRET"]).strip()
+        access_token = st.session_state.get("definedge_session_key", "")
+        ws_creds = st.session_state.get("definedge_ws_creds", {})
+        if not access_token:
+            render_header()
+            st.info("🔒 Definedge Authentication Required")
+            if "definedge_otp_token" not in st.session_state:
+                if st.button("Request Login OTP"):
+                    otp_token, msg = login_definedge_step1(api_token, api_secret)
+                    if otp_token:
+                        st.session_state["definedge_otp_token"] = otp_token
+                        st.rerun()
+                    else:
+                        st.error(msg)
+            else:
+                manual_otp = st.text_input("Enter 6-Digit OTP", max_chars=6)
+                c1, c2 = st.columns([1, 4])
+                if c1.button("Verify & Login"):
+                    session_data, msg = login_definedge_step2(api_token, api_secret, st.session_state["definedge_otp_token"], manual_otp)
+                    if session_data:
+                        st.session_state["definedge_session_key"] = session_data["api_session_key"]
+                        st.session_state["definedge_ws_creds"] = session_data
+                        st.rerun()
+                    else:
+                        st.error(msg)
+                if c2.button("Cancel / Resend"):
+                    st.session_state.pop("definedge_otp_token", None)
+                    st.rerun()
+            st.stop()
+    else:
+        api_provider = "Upstox"
+        access_token = st.secrets.get("UPSTOX_ACCESS_TOKEN", "")
+        ws_creds = {}
+
+    use_candles = True
+    target_expiry_idx = 0
+    auto_refresh = True
+    refresh_interval = 30
+else:
+    with st.sidebar:
+        st.title("⚙️ Control Panel")
+        creds = load_api_creds()
+        default_provider_idx = 1 if (creds.get("upstox_token") and not creds.get("definedge_session_key")) else 0
+        api_provider = st.radio("API Provider", ["Definedge", "Upstox"], index=default_provider_idx, horizontal=True)
+
+        if api_provider == "Upstox":
+            saved_tok = creds.get("upstox_token", "")
+            access_token = st.text_input("Upstox Access Token", value=saved_tok, type="password")
+            ws_creds = {}
+            if access_token != saved_tok:
+                creds["upstox_token"] = access_token
+                save_api_creds(creds)
+        else:
+            saved_dt = creds.get("definedge_token", "")
+            saved_ds = creds.get("definedge_secret", "")
+            api_token = st.text_input("Definedge API Token", value=saved_dt, type="password").strip()
+            api_secret = st.text_input("Definedge API Secret", value=saved_ds, type="password").strip()
+            if api_token != saved_dt or api_secret != saved_ds:
+                creds.update({
+                    "definedge_token": api_token, "definedge_secret": api_secret,
+                    "definedge_session_key": "", "definedge_uid": "",
+                    "definedge_actid": "", "definedge_susertoken": "",
+                })
+                save_api_creds(creds)
+                st.session_state.pop("definedge_otp_token", None)
+
+            access_token = creds.get("definedge_session_key", "")
+            ws_creds = {
+                "uid": creds.get("definedge_uid", ""),
+                "actid": creds.get("definedge_actid", ""),
+                "susertoken": creds.get("definedge_susertoken", ""),
+            }
+
+            if api_token and api_secret and not access_token:
+                if "definedge_otp_token" not in st.session_state:
+                    if st.button("Send OTP", use_container_width=True):
+                        with st.spinner("Requesting OTP..."):
+                            otp_token, msg = login_definedge_step1(api_token, api_secret)
+                        if otp_token:
+                            st.session_state["definedge_otp_token"] = otp_token
+                            st.success("OTP Sent!")
+                            time.sleep(0.8)
+                            st.rerun()
+                        else:
+                            st.error(msg)
+                else:
+                    manual_otp = st.text_input("Enter 6-Digit OTP", max_chars=6)
+                    b1, b2 = st.columns(2)
+                    if b1.button("Verify OTP", use_container_width=True):
+                        session_data, msg = login_definedge_step2(
+                            api_token, api_secret, st.session_state["definedge_otp_token"], manual_otp
+                        )
+                        if session_data:
+                            creds.update({
+                                "definedge_session_key": session_data["api_session_key"],
+                                "definedge_uid": session_data.get("uid", ""),
+                                "definedge_actid": session_data.get("actid", ""),
+                                "definedge_susertoken": session_data.get("susertoken", ""),
+                            })
+                            save_api_creds(creds)
+                            st.session_state.pop("definedge_otp_token", None)
+                            st.success("Logged In!")
+                            time.sleep(0.8)
+                            st.rerun()
+                        else:
+                            st.error(msg)
+                    if b2.button("Resend", use_container_width=True):
+                        st.session_state.pop("definedge_otp_token", None)
+                        st.rerun()
+            elif access_token:
+                st.success("Connected to Definedge ✅")
+                if st.button("Logout of Definedge", use_container_width=True):
+                    creds.update({
+                        "definedge_session_key": "", "definedge_uid": "",
+                        "definedge_actid": "", "definedge_susertoken": "",
+                    })
+                    save_api_creds(creds)
+                    st.rerun()
+
+        use_candles = st.checkbox(
+            "Fetch Intraday Candles (ST / RSI / OBV / RS)",
+            value=True,
+            help="Fetches OHLCV candles from Upstox/Definedge for full Q-Trend calculations and exact timestamps.",
+        )
+
+        st.markdown("---")
+        st.header("Data Management")
+        if st.button("⚡ Refresh Live Data", use_container_width=True):
+            st.session_state["force_refresh_qt"] = True
+            st.rerun()
+
+        st.subheader("NSE Instrument JSON")
+        if st.button("🔄 Download Latest", use_container_width=True):
+            with st.spinner("Downloading NSE.json..."):
+                ok, msg = download_nse_json()
+            if ok:
+                st.session_state["nse_json_checked_date"] = get_ist_now().strftime("%Y-%m-%d")
+                st.success(msg)
+                st.rerun()
+            else:
+                st.error(msg)
+        meta = load_meta()
+        if "NSE_JSON" in meta and os.path.exists(NSE_JSON_PATH):
+            st.caption(f"📅 NSE.json: {meta['NSE_JSON']}")
+
+        today_ist = get_ist_now().date()
+
+        st.subheader("1. Equity (CM) Bhavcopy")
+        cm_d, cm_b = st.columns([1.3, 1.0])
+        cm_date = cm_d.date_input("CM Date", value=today_ist - timedelta(days=1), max_value=today_ist, key="cm_pick_date", label_visibility="collapsed")
+        if cm_b.button("📥 Fetch", key="fetch_cm_btn", use_container_width=True):
+            with st.spinner("Fetching NSE CM Bhavcopy..."):
+                found, raw, label = fetch_single_nse_bhavcopy(cm_date, segment="CM")
+            if raw:
+                os.makedirs("data", exist_ok=True)
+                with open(FILES["CM_Bhavcopy"], "wb") as f:
+                    f.write(raw)
+                save_meta("CM_Bhavcopy", label)
+                st.success(f"CM Bhavcopy loaded: {label}")
+                st.rerun()
+            else:
+                st.error("No CM Bhavcopy found.")
+        _render_manual_upload("CM_Bhavcopy", "Upload NSE CM Bhavcopy (CSV/ZIP)", "cm_up", "CM Bhavcopy", accept_multiple=True)
+        meta = load_meta()
+        if "CM_Bhavcopy" in meta and os.path.exists(FILES["CM_Bhavcopy"]):
+            st.caption(f"📅 CM Data: {meta['CM_Bhavcopy']}")
+
+        st.subheader("2. Options Bhavcopy (F&O)")
+        expiry_type = st.radio("Expiry", ["Current Month", "Next Month"], index=0, horizontal=True)
+        target_expiry_idx = 0 if expiry_type == "Current Month" else 1
+
+        sc_d, sc_b = st.columns([1.3, 1.0])
+        strike_date = sc_d.date_input("Strike Date", value=today_ist - timedelta(days=1), max_value=today_ist, key="fo_strike_date", label_visibility="collapsed")
+        if sc_b.button("📥 Strike", key="fetch_strike_btn", use_container_width=True):
+            with st.spinner("Fetching Strike Selection..."):
+                found, raw, label = fetch_single_nse_bhavcopy(strike_date, segment="FO")
+            if raw:
+                os.makedirs("data", exist_ok=True)
+                with open(FILES["Strike_Selection"], "wb") as f:
+                    f.write(raw)
+                save_meta("Strike_Selection", label)
+                st.success(f"Strike Selection: {label}")
+                st.rerun()
+            else:
+                st.error("No F&O Bhavcopy found.")
+        _render_manual_upload("Strike_Selection", "Upload Strike Selection (CSV/ZIP)", "fo_strike_up", "Strike Selection")
+
+        fo_range = st.date_input(
+            "F&O OHLC Date / Range",
+            value=(today_ist - timedelta(days=7), today_ist - timedelta(days=1)),
+            max_value=today_ist,
+            key="fo_range_pick",
+        )
+        if st.button("📥 Fetch F&O Range", key="fetch_fo_range_btn", use_container_width=True):
+            if isinstance(fo_range, (list, tuple)):
+                sd = fo_range[0]
+                ed = fo_range[1] if len(fo_range) > 1 else sd
+            else:
+                sd = ed = fo_range
+            with st.spinner(f"Fetching F&O Bhavcopy ({sd} to {ed})..."):
+                raw, label, err = fetch_nse_bhavcopy_range(sd, ed, segment="FO")
+            if raw:
+                os.makedirs("data", exist_ok=True)
+                with open(FILES["FO_Bhavcopy"], "wb") as f:
+                    f.write(raw)
+                save_meta("FO_Bhavcopy", label)
+                st.success(f"F&O Data: {label}")
+                st.rerun()
+            else:
+                st.error(err)
+        _render_manual_upload("FO_Bhavcopy", "Upload F&O Bhavcopy (CSV/ZIP)", "fo_bhav_up", "F&O Bhavcopy", accept_multiple=True)
+        meta = load_meta()
+        if "FO_Bhavcopy" in meta and os.path.exists(FILES["FO_Bhavcopy"]):
+            st.caption(f"📅 F&O Data: {meta['FO_Bhavcopy']}")
+
+        st.markdown("---")
+        st.header("Auto Refresh")
+        auto_refresh = st.checkbox("Enable Auto-Refresh", value=False)
+        refresh_interval = st.slider("Refresh Interval (sec)", min_value=15, max_value=180, value=60)
+
+
+# =====================================================================
+# MAIN DASHBOARD
+# =====================================================================
+ensure_fresh_nse_json()
+eq_df, idx_df, fo_json_df = load_nse_instruments()
+
+if eq_df.empty and idx_df.empty and fo_json_df.empty:
+    render_header(provider=api_provider, is_live=bool(access_token))
+    st.error("Critical Error: NSE.json could not be loaded. Click 'Download Latest' in the sidebar.")
+    st.stop()
+
+run_every = refresh_interval if auto_refresh else None
+force_refresh = st.session_state.pop("force_refresh_qt", False)
+st.session_state["_outer_ran"] = True
+
+pre_sf = st.session_state.get("qt_filters", dict(DEFAULT_FILTERS))
+bench_inst = resolve_benchmark_instrument(idx_df)
+max_bd = max(int(pre_sf["cr_back_days"]), int(pre_sf["st_cr_back_days"]))
+df_bench_scan = (
+    _ensure_benchmark_candles(
+        bench_inst, api_provider, access_token,
+        scan_tf=pre_sf["scan_tf"], bo_period=pre_sf["bo_period"],
+        max_back_days=max_bd, force_fetch=force_refresh,
+    )
+    if (use_candles and access_token)
+    else None
+)
+
+mode_label = "OHLCV Candles + LTP" if (use_candles and access_token) else "Bhavcopy / EOD"
+render_header(
+    provider=api_provider,
+    is_live=bool(access_token),
+    data_mode=mode_label,
+    bench_ok=bool(df_bench_scan is not None and not df_bench_scan.empty),
+)
+
+tab_eq, tab_fo = st.tabs(
+    ["📈 Spot & Indices", "⚡ Options"],
+    key="main_section_tabs",
+    on_change="rerun",
+)
+is_options_tab = st.session_state.get("main_section_tabs") == "⚡ Options"
+sf = render_filter_sidebar(show_options_controls=is_options_tab)
+
+# If user just changed TF / BO period / Back Days in sidebar, refresh benchmark immediately
+new_max_bd = max(int(sf["cr_back_days"]), int(sf["st_cr_back_days"]))
+if (use_candles and access_token) and (
+    sf["scan_tf"] != pre_sf["scan_tf"]
+    or sf["bo_period"] != pre_sf["bo_period"]
+    or new_max_bd != max_bd
+):
+    df_bench_scan = _ensure_benchmark_candles(
+        bench_inst, api_provider, access_token,
+        scan_tf=sf["scan_tf"], bo_period=sf["bo_period"],
+        max_back_days=new_max_bd, force_fetch=True,
+    )
+
+with tab_eq:
+    @st.fragment(run_every=run_every)
+    def render_eq_tab() -> None:
+        outer_ran = st.session_state.pop("_outer_ran", False)
+        should_fetch = force_refresh or (not outer_ran) or (not st.session_state.get("_eq_loaded_once", False))
+        st.session_state["_eq_loaded_once"] = True
+
+        cur_sf = st.session_state.get("qt_filters", dict(DEFAULT_FILTERS))
+        cm_ohlc_map = extract_cm_ohlc_from_bhavcopy(FILES["CM_Bhavcopy"], bo_mode=cur_sf["bo_period"])
+
+        if not access_token and not cm_ohlc_map:
+            st.warning(
+                "No live API session and no CM Bhavcopy loaded. Log in via Definedge/Upstox "
+                "OR click Fetch under '1. Equity (CM) Bhavcopy' in the sidebar."
+            )
+            return
+
+        if cur_sf["show_stock_tb"]:
+            spot_scope = st.radio(
+                "Spot Scope",
+                options=["Selected Group", "All Spot"],
+                index=0,
+                horizontal=True,
+                format_func=lambda x: f"Selected Group ({cur_sf['group_sel']})" if x == "Selected Group" else x,
+                key="spot_scope_radio",
+                label_visibility="collapsed",
+            )
+            use_spot_group = spot_scope == "Selected Group"
+            if use_spot_group:
+                stock_syms = _get_group_symbols(cur_sf["group_sel"])
+                scope_label = cur_sf["group_sel"]
+            else:
+                stock_syms = _get_all_fo_stock_symbols(fo_json_df)
+                scope_label = "All Spot"
+
+            stock_insts = resolve_stock_instruments(stock_syms, eq_df)
+            df_stocks = run_equity_index_scan(
+                stock_insts, cur_sf, api_provider, access_token, ws_creds,
+                use_candles=use_candles, cm_ohlc_map=cm_ohlc_map, df_bench=df_bench_scan,
+                fetch_live=should_fetch, cache_label="stocks",
+                auto_fetch_candles=(use_spot_group and cur_sf["group_sel"] != "All Groups") or len(stock_insts) <= 60,
+            )
+
+            loaded_spot_c = st.session_state.get("_candles_stocks", {})
+            spot_ltp_map = st.session_state.get("_ltp_snap_stocks", {})
+            key_field = "upstox_key" if api_provider == "Upstox" else "definedge_key"
+            missing_spot = [i for i in stock_insts if i["symbol"] not in loaded_spot_c]
+            if cur_sf.get("use_ltp_flt"):
+                min_l = float(cur_sf.get("ltp_flt_val", 0.0))
+                flt_missing = [i for i in missing_spot if spot_ltp_map.get(i[key_field], 0.0) > min_l]
+                if flt_missing:
+                    missing_spot = flt_missing
+            loaded_spot_cnt = sum(1 for i in stock_insts if i["symbol"] in loaded_spot_c)
+
+            if not use_spot_group or cur_sf["group_sel"] == "All Groups":
+                sc1, sc2 = st.columns([4.2, 1.8], vertical_alignment="center")
+                sc1.caption(
+                    f"Scope: **{scope_label}** ({len(stock_insts)} stocks) · TF: **{cur_sf['scan_tf']}** · "
+                    f"Candles loaded: **{loaded_spot_cnt}/{len(stock_insts)}**"
+                )
+                if access_token and missing_spot and sc2.button(
+                    f"⚡ Load Candles ({min(len(missing_spot), 60)})",
+                    key="spot_scan_candles_btn",
+                    use_container_width=True,
+                ):
+                    batch = missing_spot[:60]
+                    bd_max = max(int(cur_sf["cr_back_days"]), int(cur_sf["st_cr_back_days"]))
+                    with st.spinner(f"Fetching OHLCV candles for {len(batch)} stocks..."):
+                        fetched_c = fetch_candles_batch(
+                            batch, access_token, provider=api_provider,
+                            scan_tf=cur_sf["scan_tf"], bo_mode=cur_sf["bo_period"], max_back_days=bd_max,
+                            max_workers=8,
+                        )
+                    merged_c = dict(loaded_spot_c)
+                    merged_c.update(fetched_c)
+                    st.session_state["_candles_stocks"] = merged_c
+                    st.rerun()
+
+            if cur_sf["show_vt"] and use_candles and access_token:
+                with st.expander("📊 Q-Trend Value Table (Chart vs HTF)", expanded=True):
+                    _render_value_table(stock_insts, cur_sf, api_provider, access_token, bench_inst, df_bench_scan)
+
+            _render_kpis(df_stocks, cur_sf, scope_label=scope_label)
+            _render_styled_table(
+                f"STOCKS: {scope_label}  |  TF: {cur_sf['scan_tf']}",
+                df_stocks, cur_sf, key_prefix="qt_stocks", include_fo_cols=False,
+            )
+
+        if cur_sf["show_idx_tb"]:
+            idx_insts = resolve_index_instruments(idx_df)
+            idx_sf = dict(cur_sf, use_ltp_flt=False)
+            df_idx = run_equity_index_scan(
+                idx_insts, idx_sf, api_provider, access_token, ws_creds,
+                use_candles=use_candles, cm_ohlc_map={}, df_bench=df_bench_scan,
+                fetch_live=should_fetch, cache_label="indices",
+            )
+            if not cur_sf["show_stock_tb"] and not df_idx.empty:
+                _render_kpis(df_idx, idx_sf, scope_label="Sector Indices")
+            _render_styled_table(
+                f"INDICES  |  TF: {cur_sf['scan_tf']}",
+                df_idx, idx_sf, key_prefix="qt_indices", include_fo_cols=False,
+            )
+
+    render_eq_tab()
+
+with tab_fo:
+    if not os.path.exists(FILES["FO_Bhavcopy"]):
+        st.info("Fetch or upload '2. Options Bhavcopy (F&O)' in the sidebar to run Q-Trend scanning on options.")
+    else:
+        strike_file = FILES["Strike_Selection"] if os.path.exists(FILES["Strike_Selection"]) else None
+        df_fo, target_exp, _ = process_fo_bhavcopy(
+            FILES["FO_Bhavcopy"], fo_json_df,
+            target_expiry_index=target_expiry_idx,
+            strike_bhav_file=strike_file,
+            prev_bhav_file=None,
+            bo_mode=sf["bo_period"],
+        )
+        if df_fo.empty:
+            st.warning("No ATM option rows matched between F&O Bhavcopy and NSE.json.")
+        else:
+            @st.fragment(run_every=run_every)
+            def render_fo_tab() -> None:
+                cur_sf = st.session_state.get("qt_filters", dict(DEFAULT_FILTERS))
+                fo_sf = dict(cur_sf, use_ltp_flt=False)
+
+                opt_scope = st.radio(
+                    "Options Scope",
+                    options=["Selected Group", "All F&O"],
+                    index=0,
+                    horizontal=True,
+                    format_func=lambda x: f"Selected Group ({fo_sf['group_sel']})" if x == "Selected Group" else x,
+                    key="fo_scope_radio",
+                    label_visibility="collapsed",
+                )
+                use_group_scope = opt_scope == "Selected Group"
+                if use_group_scope and fo_sf["group_sel"] != "All Groups":
+                    grp_syms = set(_get_group_symbols(fo_sf["group_sel"]))
+                    scoped_df = df_fo[df_fo["Symbol"].isin(grp_syms)].copy()
+                else:
+                    scoped_df = df_fo.copy()
+
+                ms_raw = str(fo_sf.get("min_strike", "")).strip()
+                if ms_raw and "StrikePrice" in scoped_df.columns:
+                    try:
+                        scoped_df = scoped_df[scoped_df["StrikePrice"] >= float(ms_raw)]
+                    except ValueError:
+                        pass
+                ml_raw = str(fo_sf.get("max_lot", "")).strip()
+                if ml_raw and "Lot Size" in scoped_df.columns:
+                    try:
+                        scoped_df = scoped_df[scoped_df["Lot Size"] <= float(ml_raw)]
+                    except ValueError:
+                        pass
+
+                df_res = run_fo_qtrend_scan(
+                    scoped_df, fo_sf, api_provider, access_token, ws_creds,
+                    use_candles=use_candles, df_bench=df_bench_scan,
+                    fetch_live=force_refresh or (not st.session_state.get("_fo_loaded_once", False)),
+                    auto_fetch_candles=use_group_scope or (len(scoped_df) <= 60),
+                )
+                st.session_state["_fo_loaded_once"] = True
+                exp_str = target_exp.strftime("%d-%b-%Y") if target_exp is not None else ""
+
+                key_field = "upstox_key" if api_provider == "Upstox" else "definedge_key"
+                loaded_c = st.session_state.get("_fo_candles", {})
+                scoped_keys = scoped_df[key_field].dropna().unique().tolist()
+                loaded_cnt = sum(1 for k in scoped_keys if k in loaded_c)
+                missing_recs = [
+                    rec for rec in scoped_df.to_dict("records")
+                    if rec.get(key_field) and rec.get(key_field) not in loaded_c
+                ]
+
+                fc1, fc2 = st.columns([4.2, 1.8], vertical_alignment="center")
+                expiry_pill_html = ""
+                if target_exp is not None:
+                    exp_date = pd.to_datetime(target_exp).date()
+                    days_left = max(0, (exp_date - get_ist_now().date()).days)
+                    expiry_pill_html = (
+                        f'<span class="qf-pill qf-pill-mode" style="gap:8px;">'
+                        f'<span class="qf-dte-chip">{days_left} DTE</span>'
+                        f'<span>📅 {exp_str}</span></span>'
+                    )
+                fc1.markdown(
+                    f'<div class="qf-meta-row">'
+                    f'{expiry_pill_html}'
+                    f'<span>TF: <strong>{fo_sf["scan_tf"]}</strong> · '
+                    f'BO ({fo_sf["bo_period"]}, ≥{fo_sf["bo_candle_size"]:.2f}% body) · '
+                    f'Candles loaded: <strong>{loaded_cnt}/{len(scoped_keys)}</strong></span>'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
+                if access_token and missing_recs and fc2.button(
+                    f"⚡ Load Candles ({min(len(missing_recs), 60)})",
+                    key="fo_scan_candles_btn",
+                    use_container_width=True,
+                ):
+                    batch_recs = missing_recs[:60]
+                    bd_max = max(int(fo_sf["cr_back_days"]), int(fo_sf["st_cr_back_days"]))
+                    insts = [
+                        {
+                            "symbol": rec[key_field],
+                            "upstox_key": rec["upstox_key"],
+                            "definedge_key": rec["definedge_key"],
+                        }
+                        for rec in batch_recs
+                    ]
+                    with st.spinner(f"Fetching OHLCV candles for {len(insts)} option contracts..."):
+                        cmap = fetch_candles_batch(
+                            insts, access_token, provider=api_provider,
+                            scan_tf=fo_sf["scan_tf"], bo_mode=fo_sf["bo_period"], max_back_days=bd_max,
+                            max_workers=8,
+                        )
+                    merged_c = dict(st.session_state.get("_fo_candles", {}))
+                    merged_c.update(cmap)
+                    st.session_state["_fo_candles"] = merged_c
+                    st.rerun()
+
+                layout_view = fo_sf.get("layout", "↔️ Split")
+                if layout_view == "↔️ Split":
+                    c1, c2 = st.columns(2)
+                    with c1:
+                        _render_styled_table(
+                            "📈 Calls (CE)", df_res[df_res["OptionType"] == "CE"],
+                            fo_sf, key_prefix="qt_fo_ce", include_fo_cols=True,
+                        )
+                    with c2:
+                        _render_styled_table(
+                            "📉 Puts (PE)", df_res[df_res["OptionType"] == "PE"],
+                            fo_sf, key_prefix="qt_fo_pe", include_fo_cols=True,
+                        )
+                elif layout_view == "📈 CE Max":
+                    _render_styled_table(
+                        "📈 Calls (CE)", df_res[df_res["OptionType"] == "CE"],
+                        fo_sf, key_prefix="qt_fo_ce", include_fo_cols=True,
+                    )
+                elif layout_view == "📉 PE Max":
+                    _render_styled_table(
+                        "📉 Puts (PE)", df_res[df_res["OptionType"] == "PE"],
+                        fo_sf, key_prefix="qt_fo_pe", include_fo_cols=True,
+                    )
+
+            render_fo_tab()
