@@ -20,6 +20,7 @@ from broker_api import (
     fetch_candles_batch,
     fetch_candles_definedge,
     fetch_candles_upstox,
+    fetch_intraday_update_batch,
     fetch_ltp,
     login_definedge_step1,
     login_definedge_step2,
@@ -954,65 +955,78 @@ def _render_styled_table(
         return
 
     def _style_fn(data: pd.DataFrame) -> pd.DataFrame:
-        styles = pd.DataFrame("", index=data.index, columns=data.columns)
         t = THEME
+        n = len(data)
+        cols = list(data.columns)
+        styles = pd.DataFrame("", index=data.index, columns=cols)
         recent_key = "dx_recent" if sf["hl_st_cr"] else "tzero_recent"
         fill_all = bool(sf["time_rows_filled"])
 
-        for idx in data.index:
-            is_rec = bool(meta_df.loc[idx, recent_key])
-            if is_rec:
-                styles.loc[idx, "Symbol"] = f"background-color: {t['yellow_bg']};"
-                if "% CHG" in data.columns:
-                    styles.loc[idx, "% CHG"] = f"background-color: {t['yellow_bg']};"
-            elif "% CHG" in data.columns:
-                val = float(meta_df.loc[idx, "% CHG"])
-                if val > 0:
-                    styles.loc[idx, "% CHG"] = f"background-color: {t['green_bg']};"
-                elif val < 0:
-                    styles.loc[idx, "% CHG"] = f"background-color: {t['red_bg']};"
+        is_rec = meta_df[recent_key].to_numpy(dtype=bool)
+        if np.any(is_rec):
+            styles["Symbol"] = np.where(is_rec, f"background-color: {t['yellow_bg']};", "")
 
-            if "RSI" in data.columns:
-                rv = float(meta_df.loc[idx, "RSI"])
-                if sf["use_rsi_flt"] and float(sf["rsi_min"]) <= rv <= float(sf["rsi_max"]):
-                    styles.loc[idx, "RSI"] = f"background-color: {t['purple_bg']};"
-                elif rv > 50.0:
-                    styles.loc[idx, "RSI"] = f"background-color: {t['green_bg']};"
-                else:
-                    styles.loc[idx, "RSI"] = f"background-color: {t['red_bg']};"
+        if "% CHG" in cols:
+            pct_vals = meta_df["% CHG"].to_numpy(dtype=float)
+            pct_bg = np.where(
+                is_rec, f"background-color: {t['yellow_bg']};",
+                np.where(
+                    pct_vals > 0, f"background-color: {t['green_bg']};",
+                    np.where(pct_vals < 0, f"background-color: {t['red_bg']};", ""),
+                ),
+            )
+            styles["% CHG"] = pct_bg
 
-            if "OBV" in data.columns:
-                if bool(meta_df.loc[idx, "has_vol"]):
-                    obv_f = float(meta_df.loc[idx, "obv_flag"])
-                    styles.loc[idx, "OBV"] = f"background-color: {t['green_bg'] if obv_f > 0 else t['red_bg']};"
+        if "RSI" in cols:
+            rv = meta_df["RSI"].to_numpy(dtype=float)
+            valid_r = ~np.isnan(rv)
+            r_min, r_max = float(sf["rsi_min"]), float(sf["rsi_max"])
+            if sf["use_rsi_flt"]:
+                in_rng = valid_r & (rv >= r_min) & (rv <= r_max)
+                styles["RSI"] = np.where(
+                    ~valid_r, "",
+                    np.where(
+                        in_rng, f"background-color: {t['purple_bg']};",
+                        np.where(rv > 50.0, f"background-color: {t['green_bg']};", f"background-color: {t['red_bg']};"),
+                    ),
+                )
+            else:
+                styles["RSI"] = np.where(
+                    ~valid_r, "",
+                    np.where(rv > 50.0, f"background-color: {t['green_bg']};", f"background-color: {t['red_bg']};"),
+                )
 
-            dx_col = col_map["dx_col"]
-            if dx_col in data.columns:
-                d_txt = str(data.loc[idx, dx_col])
-                d_dir = int(meta_df.loc[idx, "dx_dir"])
-                if fill_all or d_txt != "":
-                    bg = t["green_bg"] if d_dir == 1 else (t["red_bg"] if d_dir == -1 else t["gray_bg"])
-                    styles.loc[idx, dx_col] = f"background-color: {bg};"
+        if "OBV" in cols:
+            has_v = meta_df["has_vol"].to_numpy(dtype=bool)
+            obv_f = meta_df["obv_flag"].to_numpy(dtype=float)
+            styles["OBV"] = np.where(
+                ~has_v, "",
+                np.where(obv_f > 0, f"background-color: {t['green_bg']};", f"background-color: {t['red_bg']};"),
+            )
 
-            tz_col = col_map["tz_col"]
-            if tz_col in data.columns:
-                tz_txt = str(data.loc[idx, tz_col])
-                sig = int(meta_df.loc[idx, "sig"])
-                if fill_all or tz_txt != "":
-                    bg = t["green_bg"] if sig == 1 else (t["red_bg"] if sig == -1 else t["gray_bg"])
-                    styles.loc[idx, tz_col] = f"background-color: {bg};"
-
-            bo_col = col_map["bo_col"]
-            if bo_col in data.columns:
-                bo_txt = str(data.loc[idx, bo_col])
-                b_dir = int(meta_df.loc[idx, "bo_dir"])
-                if fill_all or bo_txt != "":
-                    bg = t["green_bg"] if b_dir == 1 else (t["red_bg"] if b_dir == -1 else t["gray_bg"])
-                    styles.loc[idx, bo_col] = f"background-color: {bg};"
-
+        for cname, dkey in (
+            (col_map["dx_col"], "dx_dir"),
+            (col_map["tz_col"], "sig"),
+            (col_map["bo_col"], "bo_dir"),
+        ):
+            if cname in cols:
+                txt_nonempty = data[cname].astype(str).to_numpy() != ""
+                dir_arr = meta_df[dkey].to_numpy(dtype=int)
+                show_mask = fill_all | txt_nonempty
+                styles[cname] = np.where(
+                    ~show_mask, "",
+                    np.where(
+                        dir_arr == 1, f"background-color: {t['green_bg']};",
+                        np.where(dir_arr == -1, f"background-color: {t['red_bg']};", f"background-color: {t['gray_bg']};"),
+                    ),
+                )
         return styles
 
-    fmt: Dict[str, str] = {"LTP": "{:.2f}", "% CHG": "{:+.2f}%", "RSI": "{:.2f}"}
+    fmt: Dict[str, Any] = {
+        "LTP": "{:.2f}",
+        "% CHG": "{:+.2f}%",
+        "RSI": lambda v: "—" if (v is None or pd.isna(v)) else f"{float(v):.2f}",
+    }
     if "StrikePrice" in disp.columns:
         fmt["StrikePrice"] = "{:.2f}"
     if "Lot Size" in disp.columns:
@@ -1020,7 +1034,9 @@ def _render_styled_table(
 
     height = min(900, max(180, 38 + len(disp) * 35))
     st.dataframe(
-        disp.style.set_properties(**{"font-weight": "600", "text-align": "center"}).apply(_style_fn, axis=None).format(fmt),
+        disp.style.set_properties(**{"font-weight": "600", "text-align": "center"})
+        .apply(_style_fn, axis=None)
+        .format(fmt, na_rep="—"),
         width="stretch",
         height=height,
     )
@@ -1291,47 +1307,61 @@ def run_equity_index_scan(
     candle_map: Dict[str, pd.DataFrame] = dict(st.session_state.get(c_store_key, {}))
     if use_candles and access_token and auto_fetch_candles:
         missing_insts = [i for i in instruments if i["symbol"] not in candle_map]
-        if fetch_live and len(instruments) <= 60:
-            target_insts = instruments
-        elif missing_insts:
+        cached_insts = [i for i in instruments if i["symbol"] in candle_map]
+        if missing_insts:
             if sf.get("use_ltp_flt"):
                 min_l = float(sf.get("ltp_flt_val", 0.0))
                 filtered_missing = [i for i in missing_insts if ltp_map.get(i[key_field], 0.0) > min_l]
                 if filtered_missing:
                     missing_insts = filtered_missing
             target_insts = missing_insts[:60]
-        else:
-            target_insts = []
-
-        if target_insts:
             with st.spinner(f"Fetching OHLCV candles for {len(target_insts)} {cache_label}..."):
                 fetched_c = fetch_candles_batch(
                     target_insts, access_token, provider=api_provider,
                     scan_tf=sf["scan_tf"], bo_mode=sf["bo_period"], max_back_days=max_bd,
+                    max_workers=16,
                 )
             if fetched_c:
                 candle_map.update(fetched_c)
                 st.session_state[c_store_key] = candle_map
+        elif fetch_live and cached_insts and len(cached_insts) <= 60 and api_provider == "Upstox" and sf["scan_tf"] != "D":
+            # Fast incremental refresh: only today's forming candles (<1s instead of 20-30s)
+            candle_map = fetch_intraday_update_batch(
+                cached_insts, candle_map, access_token,
+                provider=api_provider, scan_tf=sf["scan_tf"], max_workers=16,
+            )
+            st.session_state[c_store_key] = candle_map
 
+    bench_last_ts = int(df_bench["timestamp"].iloc[-1].timestamp()) if (df_bench is not None and not df_bench.empty) else 0
+    analysis_cache: Dict[Any, Dict[str, Any]] = st.session_state.setdefault(f"_acache_{cache_label}", {})
     rows = []
     for inst in instruments:
         sym = inst["symbol"]
         nse_sym = inst["nse_symbol"]
-        live_p = ltp_map.get(inst[key_field], 0.0)
+        live_p = float(ltp_map.get(inst[key_field], 0.0) or 0.0)
         df_c = candle_map.get(sym)
 
         if df_c is not None and not df_c.empty:
-            row = analyze_symbol_from_candles(
-                symbol=sym,
-                df_candles=df_c,
-                df_bench=df_bench,
-                scan_tf=sf["scan_tf"],
-                bo_period=sf["bo_period"],
-                bo_candle_size=float(sf["bo_candle_size"]),
-                cr_back_days=int(sf["cr_back_days"]),
-                st_cr_back_days=int(sf["st_cr_back_days"]),
-                live_ltp=live_p if live_p > 0 else None,
+            c_last_ts = int(df_c["timestamp"].iloc[-1].timestamp())
+            a_key = (
+                sym, c_last_ts, len(df_c), round(live_p, 2), bench_last_ts,
+                sf["scan_tf"], sf["bo_period"], float(sf["bo_candle_size"]),
+                int(sf["cr_back_days"]), int(sf["st_cr_back_days"]),
             )
+            row = analysis_cache.get(a_key)
+            if row is None:
+                row = analyze_symbol_from_candles(
+                    symbol=sym,
+                    df_candles=df_c,
+                    df_bench=df_bench,
+                    scan_tf=sf["scan_tf"],
+                    bo_period=sf["bo_period"],
+                    bo_candle_size=float(sf["bo_candle_size"]),
+                    cr_back_days=int(sf["cr_back_days"]),
+                    st_cr_back_days=int(sf["st_cr_back_days"]),
+                    live_ltp=live_p if live_p > 0 else None,
+                )
+                analysis_cache[a_key] = row
         else:
             ohlc = cm_ohlc_map.get(nse_sym.upper()) or cm_ohlc_map.get(sym.upper())
             if ohlc:
@@ -1346,6 +1376,9 @@ def run_equity_index_scan(
             else:
                 row = {"Symbol": sym, "HasData": False}
         rows.append(row)
+
+    if len(analysis_cache) > 1500:
+        analysis_cache.clear()
 
     return pd.DataFrame(rows)
 
@@ -1396,9 +1429,14 @@ def run_fo_qtrend_scan(
 
     fo_candle_map: Dict[str, pd.DataFrame] = dict(st.session_state.get("_fo_candles", {}))
     if use_candles and access_token and auto_fetch_candles:
+        recs_all = df_fo.to_dict("records")
         missing_recs = [
-            rec for rec in df_fo.to_dict("records")
+            rec for rec in recs_all
             if rec.get(key_field) and rec.get(key_field) not in fo_candle_map
+        ]
+        cached_recs = [
+            rec for rec in recs_all
+            if rec.get(key_field) and rec.get(key_field) in fo_candle_map
         ]
         if missing_recs and (fetch_live or len(missing_recs) <= 60):
             batch_recs = missing_recs[:60]
@@ -1414,12 +1452,28 @@ def run_fo_qtrend_scan(
                 fetched_c = fetch_candles_batch(
                     insts, access_token, provider=api_provider,
                     scan_tf=sf["scan_tf"], bo_mode=sf["bo_period"], max_back_days=max_bd,
-                    max_workers=8,
+                    max_workers=16,
                 )
             if fetched_c:
                 fo_candle_map.update(fetched_c)
                 st.session_state["_fo_candles"] = fo_candle_map
+        elif fetch_live and cached_recs and len(cached_recs) <= 60 and api_provider == "Upstox" and sf["scan_tf"] != "D":
+            insts = [
+                {
+                    "symbol": rec[key_field],
+                    "upstox_key": rec["upstox_key"],
+                    "definedge_key": rec["definedge_key"],
+                }
+                for rec in cached_recs
+            ]
+            fo_candle_map = fetch_intraday_update_batch(
+                insts, fo_candle_map, access_token,
+                provider=api_provider, scan_tf=sf["scan_tf"], max_workers=16,
+            )
+            st.session_state["_fo_candles"] = fo_candle_map
 
+    bench_last_ts = int(df_bench["timestamp"].iloc[-1].timestamp()) if (df_bench is not None and not df_bench.empty) else 0
+    analysis_cache: Dict[Any, Dict[str, Any]] = st.session_state.setdefault("_acache_fo", {})
     rows = []
     for rec in df_fo.to_dict("records"):
         k = rec.get(key_field, "")
@@ -1430,17 +1484,27 @@ def run_fo_qtrend_scan(
         df_c = fo_candle_map.get(k)
 
         if df_c is not None and not df_c.empty:
-            res = analyze_symbol_from_candles(
-                symbol=str(rec["Symbol"]),
-                df_candles=df_c,
-                df_bench=df_bench,
-                scan_tf=sf["scan_tf"],
-                bo_period=sf["bo_period"],
-                bo_candle_size=float(sf["bo_candle_size"]),
-                cr_back_days=int(sf["cr_back_days"]),
-                st_cr_back_days=int(sf["st_cr_back_days"]),
-                live_ltp=live_p if live_p > 0 else None,
+            c_last_ts = int(df_c["timestamp"].iloc[-1].timestamp())
+            a_key = (
+                k, c_last_ts, len(df_c), round(live_p, 2), bench_last_ts,
+                sf["scan_tf"], sf["bo_period"], float(sf["bo_candle_size"]),
+                int(sf["cr_back_days"]), int(sf["st_cr_back_days"]),
             )
+            cached_res = analysis_cache.get(a_key)
+            if cached_res is None:
+                cached_res = analyze_symbol_from_candles(
+                    symbol=str(rec["Symbol"]),
+                    df_candles=df_c,
+                    df_bench=df_bench,
+                    scan_tf=sf["scan_tf"],
+                    bo_period=sf["bo_period"],
+                    bo_candle_size=float(sf["bo_candle_size"]),
+                    cr_back_days=int(sf["cr_back_days"]),
+                    st_cr_back_days=int(sf["st_cr_back_days"]),
+                    live_ltp=live_p if live_p > 0 else None,
+                )
+                analysis_cache[a_key] = cached_res
+            res = dict(cached_res)
         else:
             res = analyze_symbol_from_ohlc(
                 symbol=str(rec["Symbol"]),
@@ -1457,6 +1521,9 @@ def run_fo_qtrend_scan(
             if col in rec:
                 res[col] = rec[col]
         rows.append(res)
+
+    if len(analysis_cache) > 2000:
+        analysis_cache.clear()
 
     return pd.DataFrame(rows)
 
@@ -1693,6 +1760,9 @@ else:
             else:
                 st.error("No F&O Bhavcopy found.")
         _render_manual_upload("Strike_Selection", "Upload Strike Selection (CSV/ZIP)", "fo_strike_up", "Strike Selection")
+        meta = load_meta()
+        if "Strike_Selection" in meta and os.path.exists(FILES["Strike_Selection"]):
+            st.caption(f"📅 Strike Data: {meta['Strike_Selection']}")
 
         fo_range = st.date_input(
             "F&O OHLC Date / Range",
@@ -1793,6 +1863,11 @@ with tab_eq:
         st.session_state["_eq_loaded_once"] = True
 
         cur_sf = st.session_state.get("qt_filters", dict(DEFAULT_FILTERS))
+        if not access_token:
+            st.warning(
+                f"🔐 Not logged in for today ({get_ist_now().strftime('%Y-%m-%d')}) — showing Bhavcopy EOD `LTP` & `% CHG` only. "
+                f"Enter **{api_provider}** credentials in the left sidebar to load live OHLCV candles (`RSI`, `OBV`, `DX-Trend`, `T-Zero`, `BO`)."
+            )
         cm_ohlc_map = extract_cm_ohlc_from_bhavcopy(FILES["CM_Bhavcopy"], bo_mode=cur_sf["bo_period"])
 
         if not access_token and not cm_ohlc_map:
@@ -1840,26 +1915,32 @@ with tab_eq:
             loaded_spot_cnt = sum(1 for i in stock_insts if i["symbol"] in loaded_spot_c)
 
             if not use_spot_group or cur_sf["group_sel"] == "All Groups":
-                sc1, sc2 = st.columns([4.2, 1.8], vertical_alignment="center")
+                sc1, sc2 = st.columns([3.8, 2.2], vertical_alignment="center")
                 sc1.caption(
                     f"Scope: **{scope_label}** ({len(stock_insts)} stocks) · TF: **{cur_sf['scan_tf']}** · "
                     f"Candles loaded: **{loaded_spot_cnt}/{len(stock_insts)}**"
+                    + (f" — click button to populate remaining {len(missing_spot)} rows" if (access_token and missing_spot) else "")
                 )
                 if access_token and missing_spot and sc2.button(
-                    f"⚡ Load Candles ({min(len(missing_spot), 60)})",
+                    f"⚡ Load All Candles ({len(missing_spot)})",
                     key="spot_scan_candles_btn",
                     use_container_width=True,
                 ):
-                    batch = missing_spot[:60]
                     bd_max = max(int(cur_sf["cr_back_days"]), int(cur_sf["st_cr_back_days"]))
-                    with st.spinner(f"Fetching OHLCV candles for {len(batch)} stocks..."):
+                    merged_c = dict(loaded_spot_c)
+                    prog = st.progress(0.0, text=f"Loading candles 0/{len(missing_spot)}...")
+                    chunk_size = 32
+                    for start_i in range(0, len(missing_spot), chunk_size):
+                        batch = missing_spot[start_i : start_i + chunk_size]
                         fetched_c = fetch_candles_batch(
                             batch, access_token, provider=api_provider,
                             scan_tf=cur_sf["scan_tf"], bo_mode=cur_sf["bo_period"], max_back_days=bd_max,
-                            max_workers=8,
+                            max_workers=16,
                         )
-                    merged_c = dict(loaded_spot_c)
-                    merged_c.update(fetched_c)
+                        merged_c.update(fetched_c)
+                        done = min(start_i + chunk_size, len(missing_spot))
+                        prog.progress(done / len(missing_spot), text=f"Loading candles {done}/{len(missing_spot)}...")
+                    prog.empty()
                     st.session_state["_candles_stocks"] = merged_c
                     st.rerun()
 
@@ -1891,9 +1972,16 @@ with tab_eq:
     render_eq_tab()
 
 with tab_fo:
-    if not os.path.exists(FILES["FO_Bhavcopy"]):
+    if not is_options_tab:
+        st.caption("Open the **⚡ Options** tab to load ATM option contracts.")
+    elif not os.path.exists(FILES["FO_Bhavcopy"]):
         st.info("Fetch or upload '2. Options Bhavcopy (F&O)' in the sidebar to run Q-Trend scanning on options.")
     else:
+        if not access_token:
+            st.warning(
+                f"🔐 Not logged in for today ({get_ist_now().strftime('%Y-%m-%d')}) — showing F&O Bhavcopy EOD `LTP` & `% CHG` only. "
+                f"Log in with **{api_provider}** in the left sidebar to load option OHLCV candles (`RSI`, `OBV`, `DX-Trend`, `T-Zero`, `BO`)."
+            )
         strike_file = FILES["Strike_Selection"] if os.path.exists(FILES["Strike_Selection"]) else None
         df_fo, target_exp, _ = process_fo_bhavcopy(
             FILES["FO_Bhavcopy"], fo_json_df,
@@ -1957,7 +2045,7 @@ with tab_fo:
                     if rec.get(key_field) and rec.get(key_field) not in loaded_c
                 ]
 
-                fc1, fc2 = st.columns([4.2, 1.8], vertical_alignment="center")
+                fc1, fc2 = st.columns([3.8, 2.2], vertical_alignment="center")
                 expiry_pill_html = ""
                 if target_exp is not None:
                     exp_date = pd.to_datetime(target_exp).date()
@@ -1967,38 +2055,48 @@ with tab_fo:
                         f'<span class="qf-dte-chip">{days_left} DTE</span>'
                         f'<span>📅 {exp_str}</span></span>'
                     )
+                missing_hint = (
+                    f' · <span style="color:{THEME["kpi_blue"]};font-weight:600;">Click Load All to populate {len(missing_recs)} remaining rows</span>'
+                    if (access_token and missing_recs)
+                    else ""
+                )
                 fc1.markdown(
                     f'<div class="qf-meta-row">'
                     f'{expiry_pill_html}'
                     f'<span>TF: <strong>{fo_sf["scan_tf"]}</strong> · '
                     f'BO ({fo_sf["bo_period"]}, ≥{fo_sf["bo_candle_size"]:.2f}% body) · '
-                    f'Candles loaded: <strong>{loaded_cnt}/{len(scoped_keys)}</strong></span>'
+                    f'Candles loaded: <strong>{loaded_cnt}/{len(scoped_keys)}</strong>{missing_hint}</span>'
                     f'</div>',
                     unsafe_allow_html=True,
                 )
                 if access_token and missing_recs and fc2.button(
-                    f"⚡ Load Candles ({min(len(missing_recs), 60)})",
+                    f"⚡ Load All Candles ({len(missing_recs)})",
                     key="fo_scan_candles_btn",
                     use_container_width=True,
                 ):
-                    batch_recs = missing_recs[:60]
                     bd_max = max(int(fo_sf["cr_back_days"]), int(fo_sf["st_cr_back_days"]))
-                    insts = [
-                        {
-                            "symbol": rec[key_field],
-                            "upstox_key": rec["upstox_key"],
-                            "definedge_key": rec["definedge_key"],
-                        }
-                        for rec in batch_recs
-                    ]
-                    with st.spinner(f"Fetching OHLCV candles for {len(insts)} option contracts..."):
+                    merged_c = dict(st.session_state.get("_fo_candles", {}))
+                    prog = st.progress(0.0, text=f"Loading option candles 0/{len(missing_recs)}...")
+                    chunk_size = 32
+                    for start_i in range(0, len(missing_recs), chunk_size):
+                        batch_recs = missing_recs[start_i : start_i + chunk_size]
+                        insts = [
+                            {
+                                "symbol": rec[key_field],
+                                "upstox_key": rec["upstox_key"],
+                                "definedge_key": rec["definedge_key"],
+                            }
+                            for rec in batch_recs
+                        ]
                         cmap = fetch_candles_batch(
                             insts, access_token, provider=api_provider,
                             scan_tf=fo_sf["scan_tf"], bo_mode=fo_sf["bo_period"], max_back_days=bd_max,
-                            max_workers=8,
+                            max_workers=16,
                         )
-                    merged_c = dict(st.session_state.get("_fo_candles", {}))
-                    merged_c.update(cmap)
+                        merged_c.update(cmap)
+                        done = min(start_i + chunk_size, len(missing_recs))
+                        prog.progress(done / len(missing_recs), text=f"Loading option candles {done}/{len(missing_recs)}...")
+                    prog.empty()
                     st.session_state["_fo_candles"] = merged_c
                     st.rerun()
 

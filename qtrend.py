@@ -720,6 +720,7 @@ def analyze_symbol_from_candles(
     return {
         "Symbol": symbol,
         "HasData": True,
+        "has_candles": True,
         "LTP": round(float(ret_close), 2),
         "% CHG": round(float(ret_pct), 2),
         "RSI": round(float(ret_rsi), 2),
@@ -762,10 +763,11 @@ def analyze_symbol_from_ohlc(
     return {
         "Symbol": symbol,
         "HasData": True,
+        "has_candles": False,
         "LTP": round(price, 2),
         "% CHG": round(pct_chg, 2),
-        "RSI": 50.0,
-        "OBV": "N/A",
+        "RSI": np.nan,
+        "OBV": "—",
         "obv_flag": 0.0,
         "has_vol": False,
         "st_state": 0,
@@ -800,7 +802,7 @@ def sort_scanner_df(df: pd.DataFrame, sort_sel: str) -> pd.DataFrame:
     if sort_sel == "Percentage":
         return df.sort_values(by=["% CHG", "Symbol"], ascending=[False, True]).reset_index(drop=True)
     if sort_sel == "RSI":
-        return df.sort_values(by=["RSI", "Symbol"], ascending=[False, True]).reset_index(drop=True)
+        return df.sort_values(by=["RSI", "Symbol"], ascending=[False, True], na_position="last").reset_index(drop=True)
     if sort_sel == "OBV":
         return df.sort_values(by=["obv_flag", "% CHG", "Symbol"], ascending=[False, False, True]).reset_index(drop=True)
     if sort_sel in ("T-Zero", "DX-Trend", "BO"):

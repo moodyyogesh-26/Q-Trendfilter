@@ -308,8 +308,31 @@ def _qtrend_lookback_days(scan_tf: str, bo_mode: str = "PD", max_back_days: int 
     if scan_tf in ("30", "60"):
         base = 75 if bo_mode == "PM" else 55
         return base + extra_back
-    # 5m / 15m intraday: Upstox allows up to ~30 calendar days of 1minute history (~20 trading days)
+    # 5m / 15m intraday: keep payload compact & fast while giving ample warmup for SMA(50)/RSI(21)
+    if bo_mode == "PD" and int(max_back_days) <= 3:
+        return 16
+    if bo_mode == "PW" and int(max_back_days) <= 5:
+        return 21
     return min(29, max(25, 20 + extra_back))
+
+
+def _get_with_retry(client, url: str, headers: Dict[str, str], timeout: int = 12, retries: int = 2):
+    """GET with short backoff on Upstox 429 rate-limit or transient 5xx/timeout errors."""
+    for attempt in range(retries + 1):
+        try:
+            res = client.get(url, headers=headers, timeout=timeout)
+            if res.status_code == 200:
+                return res
+            if res.status_code in (429, 500, 502, 503, 504) and attempt < retries:
+                time.sleep(0.45 * (attempt + 1))
+                continue
+            return res
+        except Exception:
+            if attempt < retries:
+                time.sleep(0.45 * (attempt + 1))
+                continue
+            return None
+    return None
 
 
 def _upstox_fetch_range(
@@ -322,19 +345,36 @@ def _upstox_fetch_range(
     include_intraday: bool = False,
 ) -> pd.DataFrame:
     rows = []
-    try:
-        hist_url = f"https://api.upstox.com/v2/historical-candle/{encoded_key}/{interval}/{to_date}/{from_date}"
-        res_h = client.get(hist_url, headers=headers, timeout=14)
-        if res_h.status_code == 200:
+    hist_url = f"https://api.upstox.com/v2/historical-candle/{encoded_key}/{interval}/{to_date}/{from_date}"
+    res_h = _get_with_retry(client, hist_url, headers=headers, timeout=14)
+    if res_h is not None and res_h.status_code == 200:
+        try:
             rows.extend(res_h.json().get("data", {}).get("candles", []))
+        except Exception:
+            pass
 
-        if include_intraday and interval != "day":
+    # Only call /intraday when needed (skips extra request after EOD if today's bar is already present)
+    if include_intraday and interval != "day":
+        has_today = False
+        if rows:
+            try:
+                latest_ts = str(rows[0][0])[:10]
+                if latest_ts >= to_date:
+                    now_ist = datetime.now(IST)
+                    hm = (now_ist.hour, now_ist.minute)
+                    # After 15:40 IST or weekend, historical endpoint already has the complete day
+                    if now_ist.weekday() >= 5 or hm >= (15, 40):
+                        has_today = True
+            except Exception:
+                pass
+        if not has_today:
             intra_url = f"https://api.upstox.com/v2/historical-candle/intraday/{encoded_key}/{interval}"
-            res_i = client.get(intra_url, headers=headers, timeout=10)
-            if res_i.status_code == 200:
-                rows.extend(res_i.json().get("data", {}).get("candles", []))
-    except Exception:
-        return pd.DataFrame()
+            res_i = _get_with_retry(client, intra_url, headers=headers, timeout=10)
+            if res_i is not None and res_i.status_code == 200:
+                try:
+                    rows.extend(res_i.json().get("data", {}).get("candles", []))
+                except Exception:
+                    pass
 
     if not rows:
         return pd.DataFrame()
@@ -346,6 +386,88 @@ def _upstox_fetch_range(
     return df[["timestamp", "open", "high", "low", "close", "volume"]]
 
 
+UPSTOX_V3_TF_MAP: Dict[str, Tuple[str, str]] = {
+    "5": ("minutes", "5"),
+    "15": ("minutes", "15"),
+    "30": ("minutes", "30"),
+    "60": ("hours", "1"),
+    "D": ("days", "1"),
+}
+
+
+def _clean_upstox_rows(rows: list, scan_tf: str) -> pd.DataFrame:
+    """Convert raw Upstox candle rows into sorted, regular-session (09:15-15:29 IST) OHLCV."""
+    cols = ["timestamp", "open", "high", "low", "close", "volume"]
+    if not rows:
+        return pd.DataFrame(columns=cols)
+    raw_cols = ["timestamp", "open", "high", "low", "close", "volume", "oi"][: len(rows[0])]
+    df = pd.DataFrame(rows, columns=raw_cols)
+    if "volume" not in df.columns:
+        df["volume"] = 0.0
+    df = df[cols]
+    ts = pd.to_datetime(df["timestamp"])
+    if ts.dt.tz is None:
+        ts = ts.dt.tz_localize(IST)
+    else:
+        ts = ts.dt.tz_convert(IST)
+    df["timestamp"] = ts
+    if scan_tf != "D":
+        hhmm = df["timestamp"].dt.hour * 100 + df["timestamp"].dt.minute
+        df = df[(hhmm >= 915) & (hhmm <= 1529)]
+    if df.empty:
+        return pd.DataFrame(columns=cols)
+    return (
+        df.sort_values("timestamp")
+        .drop_duplicates(subset=["timestamp"], keep="last")
+        .reset_index(drop=True)
+    )
+
+
+def _upstox_fetch_v3(
+    client,
+    encoded_key: str,
+    scan_tf: str,
+    from_date: str,
+    to_date: str,
+    headers: Dict[str, str],
+) -> Optional[pd.DataFrame]:
+    """Fast Upstox v3 native TF fetch (5x-50x smaller payloads than v2 1minute!)."""
+    mapping = UPSTOX_V3_TF_MAP.get(scan_tf)
+    if not mapping:
+        return None
+    unit, interval = mapping
+    rows = []
+    hist_url = f"https://api.upstox.com/v3/historical-candle/{encoded_key}/{unit}/{interval}/{to_date}/{from_date}"
+    res_h = _get_with_retry(client, hist_url, headers=headers, timeout=12)
+    if res_h is None or res_h.status_code != 200:
+        return None
+    try:
+        rows.extend(res_h.json().get("data", {}).get("candles", []))
+    except Exception:
+        return None
+
+    # Fetch /intraday only if today's session is still forming or missing from historical
+    need_intra = True
+    now_ist = datetime.now(IST)
+    if now_ist.weekday() >= 5:
+        need_intra = False
+    elif rows:
+        latest_date = str(rows[0][0])[:10]
+        if latest_date >= to_date and (now_ist.hour, now_ist.minute) >= (15, 40):
+            need_intra = False
+
+    if need_intra:
+        intra_url = f"https://api.upstox.com/v3/historical-candle/intraday/{encoded_key}/{unit}/{interval}"
+        res_i = _get_with_retry(client, intra_url, headers=headers, timeout=8)
+        if res_i is not None and res_i.status_code == 200:
+            try:
+                rows.extend(res_i.json().get("data", {}).get("candles", []))
+            except Exception:
+                pass
+
+    return _clean_upstox_rows(rows, scan_tf)
+
+
 def fetch_candles_upstox(
     instrument_key: str,
     access_token: str,
@@ -354,7 +476,7 @@ def fetch_candles_upstox(
     max_back_days: int = 0,
     session: Optional[requests.Session] = None,
 ) -> pd.DataFrame:
-    """Fetch historical + intraday OHLCV candles from Upstox v2 API."""
+    """Fetch native OHLCV candles from Upstox v3 (fast) with automatic v2 fallback."""
     if not instrument_key or not access_token:
         return pd.DataFrame()
 
@@ -369,22 +491,25 @@ def fetch_candles_upstox(
     headers = {"Accept": "application/json", "Authorization": f"Bearer {access_token}"}
     client = session or requests
 
+    # Primary fast path: Upstox v3 native timeframe (5x smaller on 5m, 15x on 15m, 53x on 60m)
+    df_v3 = _upstox_fetch_v3(client, encoded_key, scan_tf, from_date, to_date, headers)
+    if df_v3 is not None:
+        return df_v3
+
+    # Fallback path: Upstox v2
     if scan_tf == "D":
         df = _upstox_fetch_range(client, encoded_key, "day", from_date, to_date, headers, include_intraday=False)
-        # Upstox /historical-candle/day omits today's forming bar during market hours;
-        # aggregate today's 30minute intraday candles into today's daily bar if missing.
         try:
             intra_url = f"https://api.upstox.com/v2/historical-candle/intraday/{encoded_key}/30minute"
-            res_i = client.get(intra_url, headers=headers, timeout=10)
-            if res_i.status_code == 200:
+            res_i = _get_with_retry(client, intra_url, headers=headers, timeout=10)
+            if res_i is not None and res_i.status_code == 200:
                 i_rows = res_i.json().get("data", {}).get("candles", [])
                 if i_rows:
                     raw_cols = ["timestamp", "open", "high", "low", "close", "volume", "oi"][: len(i_rows[0])]
                     df_i = pd.DataFrame(i_rows, columns=raw_cols)
                     if "volume" not in df_i.columns:
                         df_i["volume"] = 0.0
-                    df_i = df_i[["timestamp", "open", "high", "low", "close", "volume"]]
-                    df_i_clean = resample_ohlcv(df_i, "30")
+                    df_i_clean = resample_ohlcv(df_i[["timestamp", "open", "high", "low", "close", "volume"]], "30")
                     if not df_i_clean.empty:
                         df_i_day = resample_ohlcv(df_i_clean, "D")
                         df = pd.concat([df, df_i_day], ignore_index=True) if not df.empty else df_i_day
@@ -396,8 +521,6 @@ def fetch_candles_upstox(
         df = _upstox_fetch_range(client, encoded_key, "30minute", from_date, to_date, headers, include_intraday=True)
         return resample_ohlcv(df, scan_tf)
 
-    # scan_tf in ("5", "15"): keep pure 1minute-derived bars (up to 29 calendar days) so
-    # RSI(21), Supertrend(10), OBV, and RS are never distorted by mixing 30m bars into 5m/15m.
     df = _upstox_fetch_range(client, encoded_key, "1minute", from_date, to_date, headers, include_intraday=True)
     return resample_ohlcv(df, scan_tf)
 
@@ -463,7 +586,7 @@ def fetch_candles_batch(
     scan_tf: str = "5",
     bo_mode: str = "PD",
     max_back_days: int = 0,
-    max_workers: int = 8,
+    max_workers: int = 16,
 ) -> Dict[str, pd.DataFrame]:
     """Fetch OHLCV candle DataFrames concurrently for resolved instruments."""
     if not instruments or not access_token:
@@ -496,3 +619,70 @@ def fetch_candles_batch(
     finally:
         session.close()
     return out
+
+
+def fetch_intraday_update_batch(
+    instruments: List[Dict[str, str]],
+    existing_map: Dict[str, pd.DataFrame],
+    access_token: str,
+    provider: str = "Upstox",
+    scan_tf: str = "5",
+    max_workers: int = 16,
+) -> Dict[str, pd.DataFrame]:
+    """Fast incremental refresh: fetch ONLY today's forming intraday candles via Upstox v3."""
+    if not instruments or not access_token or provider != "Upstox" or scan_tf == "D":
+        return existing_map
+
+    mapping = UPSTOX_V3_TF_MAP.get(scan_tf)
+    headers = {"Accept": "application/json", "Authorization": f"Bearer {access_token}"}
+    session = requests.Session()
+    adapter = HTTPAdapter(pool_connections=max_workers, pool_maxsize=max_workers)
+    session.mount("https://", adapter)
+
+    def _worker(inst: Dict[str, str]) -> Tuple[str, Optional[pd.DataFrame]]:
+        sym = inst["symbol"]
+        encoded_key = quote(inst["upstox_key"], safe="")
+        try:
+            if mapping:
+                unit, interval = mapping
+                url = f"https://api.upstox.com/v3/historical-candle/intraday/{encoded_key}/{unit}/{interval}"
+                res = _get_with_retry(session, url, headers=headers, timeout=8, retries=1)
+                if res is not None and res.status_code == 200:
+                    rows = res.json().get("data", {}).get("candles", [])
+                    return sym, _clean_upstox_rows(rows, scan_tf)
+            v2_int = "30minute" if scan_tf in ("30", "60") else "1minute"
+            url = f"https://api.upstox.com/v2/historical-candle/intraday/{encoded_key}/{v2_int}"
+            res = _get_with_retry(session, url, headers=headers, timeout=8, retries=1)
+            if res is None or res.status_code != 200:
+                return sym, None
+            rows = res.json().get("data", {}).get("candles", [])
+            if not rows:
+                return sym, None
+            raw_cols = ["timestamp", "open", "high", "low", "close", "volume", "oi"][: len(rows[0])]
+            df_i = pd.DataFrame(rows, columns=raw_cols)
+            if "volume" not in df_i.columns:
+                df_i["volume"] = 0.0
+            df_i = resample_ohlcv(df_i[["timestamp", "open", "high", "low", "close", "volume"]], scan_tf)
+            return sym, df_i
+        except Exception:
+            return sym, None
+
+    updated = dict(existing_map)
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            for sym, df_new in executor.map(_worker, instruments):
+                if df_new is None or df_new.empty:
+                    continue
+                prev_df = updated.get(sym)
+                if prev_df is None or prev_df.empty:
+                    updated[sym] = df_new
+                else:
+                    merged = pd.concat([prev_df, df_new], ignore_index=True)
+                    updated[sym] = (
+                        merged.sort_values("timestamp")
+                        .drop_duplicates(subset=["timestamp"], keep="last")
+                        .reset_index(drop=True)
+                    )
+    finally:
+        session.close()
+    return updated

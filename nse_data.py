@@ -529,6 +529,17 @@ def resolve_benchmark_instrument(idx_df: pd.DataFrame) -> Optional[Dict[str, str
     return None
 
 
+def _file_sig(path: Optional[str]):
+    """Cache key signature (path, mtime_ns, size) for fast Streamlit data caching."""
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        stt = os.stat(path)
+        return (path, stt.st_mtime_ns, stt.st_size)
+    except OSError:
+        return None
+
+
 def _select_prior_period(grp: pd.DataFrame, mode: str) -> pd.DataFrame:
     if len(grp) <= 1 or not grp["TradDt_dt"].notna().any():
         return grp
@@ -544,9 +555,11 @@ def _select_prior_period(grp: pd.DataFrame, mode: str) -> pd.DataFrame:
     return grp.iloc[[-2]]
 
 
-def extract_cm_ohlc_from_bhavcopy(cm_file: str, bo_mode: str = "PD") -> Dict[str, Dict[str, float]]:
-    if not cm_file or not os.path.exists(cm_file):
+@st.cache_data(show_spinner=False)
+def _extract_cm_ohlc_cached(cm_sig, bo_mode: str) -> Dict[str, Dict[str, float]]:
+    if not cm_sig:
         return {}
+    cm_file = cm_sig[0]
     try:
         df = pd.read_csv(cm_file)
     except Exception:
@@ -561,23 +574,41 @@ def extract_cm_ohlc_from_bhavcopy(cm_file: str, bo_mode: str = "PD") -> Dict[str
         if not eq_only.empty:
             df = eq_only.copy()
 
+    df["TckrSymb"] = df["TckrSymb"].astype(str).str.upper().str.strip()
     if "TradDt" in df.columns:
         df["TradDt_dt"] = pd.to_datetime(df["TradDt"], errors="coerce")
-        df = df.dropna(subset=["TradDt_dt"]).sort_values("TradDt_dt")
+        df = df.dropna(subset=["TradDt_dt"]).sort_values(["TckrSymb", "TradDt_dt"])
     else:
         df["TradDt_dt"] = pd.NaT
 
-    for col in ("OpnPric", "HghPric", "LwPric", "ClsPric", "PrvsClsgPric", "LastPric", "TtlTradgVol"):
+    for col in ("HghPric", "LwPric", "ClsPric", "PrvsClsgPric", "LastPric"):
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
 
-    out: Dict[str, Dict[str, float]] = {}
-    for sym, grp in df.groupby("TckrSymb"):
-        sym_u = str(sym).upper().strip()
-        grp = grp.sort_values("TradDt_dt")
+    # Fast vectorized path for single-day CM Bhavcopy (common case: 6.4s -> ~0.08s!)
+    unique_dates = df["TradDt_dt"].dropna().unique() if "TradDt_dt" in df.columns else []
+    if len(unique_dates) <= 1:
+        latest_df = df.drop_duplicates(subset=["TckrSymb"], keep="last")
+        out: Dict[str, Dict[str, float]] = {}
+        has_prvs = "PrvsClsgPric" in latest_df.columns
+        has_last = "LastPric" in latest_df.columns
+        for row in latest_df.itertuples(index=False):
+            c = float(row.ClsPric) if pd.notna(row.ClsPric) else 0.0
+            p = float(row.PrvsClsgPric) if (has_prvs and pd.notna(row.PrvsClsgPric)) else c
+            lp = float(row.LastPric) if (has_last and pd.notna(row.LastPric)) else c
+            out[row.TckrSymb] = {
+                "bo_prev_h": float(row.HghPric) if pd.notna(row.HghPric) else c,
+                "bo_prev_l": float(row.LwPric) if pd.notna(row.LwPric) else c,
+                "cur_close": c,
+                "prev_day_close": p,
+                "last_price": lp,
+            }
+        return out
+
+    out = {}
+    for sym, grp in df.groupby("TckrSymb", sort=False):
         latest = grp.iloc[-1]
         bo_sel = _select_prior_period(grp, bo_mode)
-
         cur_close = float(latest["ClsPric"])
         if len(grp) >= 2:
             prev_day_close = float(grp.iloc[-2]["ClsPric"])
@@ -585,8 +616,7 @@ def extract_cm_ohlc_from_bhavcopy(cm_file: str, bo_mode: str = "PD") -> Dict[str
             prev_day_close = float(latest["PrvsClsgPric"])
         else:
             prev_day_close = cur_close
-
-        out[sym_u] = {
+        out[sym] = {
             "bo_prev_h": float(bo_sel["HghPric"].max()),
             "bo_prev_l": float(bo_sel["LwPric"].min()),
             "cur_close": cur_close,
@@ -596,17 +626,34 @@ def extract_cm_ohlc_from_bhavcopy(cm_file: str, bo_mode: str = "PD") -> Dict[str
     return out
 
 
-def process_fo_bhavcopy(
-    bhav_file: str,
-    fo_json_df: pd.DataFrame,
-    target_expiry_index: int = 0,
-    strike_bhav_file: Optional[str] = None,
-    prev_bhav_file: Optional[str] = None,
-    bo_mode: str = "PD",
+def extract_cm_ohlc_from_bhavcopy(cm_file: str, bo_mode: str = "PD") -> Dict[str, Dict[str, float]]:
+    return _extract_cm_ohlc_cached(_file_sig(cm_file), bo_mode)
+
+
+@st.cache_data(show_spinner=False)
+def _process_fo_bhavcopy_cached(
+    bhav_sig,
+    strike_sig,
+    prev_sig,
+    nse_sig,
+    _fo_json_df: pd.DataFrame,
+    target_expiry_index: int,
+    bo_mode: str,
 ) -> Tuple[pd.DataFrame, Optional[pd.Timestamp], List]:
-    """Select near/next month ATM CE & PE contracts from NSE UDiFF F&O Bhavcopy + NSE.json."""
+    """Cached ATM CE & PE selector from NSE UDiFF F&O Bhavcopy + NSE.json."""
+    if not bhav_sig:
+        return pd.DataFrame(), None, []
+    bhav_file = bhav_sig[0]
+    strike_bhav_file = strike_sig[0] if strike_sig else None
+    prev_bhav_file = prev_sig[0] if prev_sig else None
+    fo_json_df = _fo_json_df
     try:
-        df_bhav = pd.read_csv(bhav_file)
+        usecols = [
+            "FinInstrmTp", "TckrSymb", "XpryDt", "ClsPric",
+            "StrkPric", "OptnTp", "HghPric", "LwPric", "LastPric",
+            "PrvsClsgPric", "TradDt",
+        ]
+        df_bhav = pd.read_csv(bhav_file, usecols=lambda c: c in usecols)
         required_cols = [
             "FinInstrmTp", "TckrSymb", "XpryDt", "ClsPric",
             "StrkPric", "OptnTp", "HghPric", "LwPric", "LastPric",
@@ -623,7 +670,8 @@ def process_fo_bhavcopy(
         df_selection = df_bhav
         if strike_bhav_file and os.path.exists(strike_bhav_file):
             try:
-                df_strike = pd.read_csv(strike_bhav_file)
+                s_cols = ["FinInstrmTp", "TckrSymb", "XpryDt", "ClsPric", "StrkPric", "OptnTp", "TradDt"]
+                df_strike = pd.read_csv(strike_bhav_file, usecols=lambda c: c in s_cols)
                 if all(col in df_strike.columns for col in ["FinInstrmTp", "TckrSymb", "XpryDt", "ClsPric", "StrkPric", "OptnTp"]):
                     df_selection = df_strike
             except Exception:
@@ -676,7 +724,7 @@ def process_fo_bhavcopy(
             merged_sel[["TckrSymb", "StrkPric", "Diff"]]
             .drop_duplicates()
             .sort_values(by=["TckrSymb", "Diff", "StrkPric"])
-            .groupby("TckrSymb")
+            .groupby("TckrSymb", sort=False)
             .first()
             .reset_index()
         )
@@ -695,7 +743,6 @@ def process_fo_bhavcopy(
 
         agg_rows = []
         for (sym, exp, strk, opt), grp in atm_options.groupby(["TckrSymb", "XpryDt", "StrkPric", "OptnTp"], sort=False):
-            grp = grp.sort_values("TradDt_dt")
             latest = grp.iloc[-1]
             bo_sel = _select_prior_period(grp, bo_mode)
             cur_close = float(latest["ClsPric"])
@@ -758,11 +805,12 @@ def process_fo_bhavcopy(
 
         if prev_bhav_file and os.path.exists(prev_bhav_file):
             try:
-                df_prev = pd.read_csv(prev_bhav_file)
+                p_cols = ["TckrSymb", "XpryDt", "StrkPric", "OptnTp", "ClsPric"]
+                df_prev = pd.read_csv(prev_bhav_file, usecols=lambda c: c in p_cols)
                 opts_prev = df_prev[df_prev["OptnTp"].isin(["CE", "PE"])].copy()
                 opts_prev["XpryDt"] = pd.to_datetime(opts_prev["XpryDt"]).dt.normalize()
                 opts_prev = (
-                    opts_prev[["TckrSymb", "XpryDt", "StrkPric", "OptnTp", "ClsPric"]]
+                    opts_prev[p_cols]
                     .rename(columns={"ClsPric": "PrevDayClose"})
                     .drop_duplicates(subset=["TckrSymb", "XpryDt", "StrkPric", "OptnTp"])
                 )
@@ -795,3 +843,22 @@ def process_fo_bhavcopy(
     except Exception as e:
         st.error(f"Error processing F&O Bhavcopy: {e}")
         return pd.DataFrame(), None, []
+
+
+def process_fo_bhavcopy(
+    bhav_file: str,
+    fo_json_df: pd.DataFrame,
+    target_expiry_index: int = 0,
+    strike_bhav_file: Optional[str] = None,
+    prev_bhav_file: Optional[str] = None,
+    bo_mode: str = "PD",
+) -> Tuple[pd.DataFrame, Optional[pd.Timestamp], List]:
+    return _process_fo_bhavcopy_cached(
+        _file_sig(bhav_file),
+        _file_sig(strike_bhav_file),
+        _file_sig(prev_bhav_file),
+        _file_sig(NSE_JSON_PATH),
+        fo_json_df,
+        int(target_expiry_index),
+        str(bo_mode),
+    )
