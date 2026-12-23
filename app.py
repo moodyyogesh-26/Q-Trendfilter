@@ -11,20 +11,32 @@ import os
 import time
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
+from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 import pandas as pd
 import streamlit as st
 
 from broker_api import (
+    fetch_candles_aliceblue,
     fetch_candles_batch,
     fetch_candles_definedge,
     fetch_candles_upstox,
     fetch_intraday_update_batch,
     fetch_ltp,
+    get_aliceblue_login_url,
+    login_aliceblue_get_session,
     login_definedge_step1,
     login_definedge_step2,
 )
+
+
+def _key_field(provider: str) -> str:
+    if provider == "Upstox":
+        return "upstox_key"
+    if provider == "AliceBlue":
+        return "aliceblue_key"
+    return "definedge_key"
 from nse_data import (
     FILES,
     NSE_JSON_PATH,
@@ -515,6 +527,7 @@ def render_header(
     is_live: bool = False,
     data_mode: str = "",
     bench_ok: bool = False,
+    target_exp=None,
 ) -> None:
     now_str = get_ist_now().strftime("%H:%M:%S")
     feed_pill = ""
@@ -535,14 +548,24 @@ def render_header(
         if bench_ok
         else '<span class="qf-pill">RS: NIFTY —</span>'
     )
+    exp_pill = ""
+    if target_exp is not None:
+        exp_date = pd.to_datetime(target_exp).date()
+        days_left = max(0, (exp_date - get_ist_now().date()).days)
+        exp_str = target_exp.strftime("%d-%b-%Y") if hasattr(target_exp, "strftime") else str(target_exp)
+        exp_pill = (
+            f'<span class="qf-pill qf-pill-mode" style="gap:8px;">'
+            f'<span class="qf-dte-chip">{days_left} DTE</span>'
+            f'<span>📅 {exp_str}</span></span>'
+        )
     time_pill = f'<span class="qf-pill">🕒 {now_str} IST</span>'
 
-    badges_html = "".join(p for p in (mode_pill, rs_pill, feed_pill, time_pill) if p)
+    badges_html = "".join(p for p in (mode_pill, rs_pill, feed_pill, exp_pill, time_pill) if p)
     st.markdown(
         f'<div class="qf-topbar">'
         f'<div>'
         f'<div class="qf-title">Q-Trend Filter</div>'
-        f'<div class="qf-subtitle">Multi-Asset Quad Trend Scanner v2.0 · ST / RSI / OBV / RS · Spot &amp; Options</div>'
+        f'<div class="qf-subtitle">Multi-Asset Quad Trend Scanner v2.0 · ST / RSI / OBV / RS · Options · Spot &amp; Indices</div>'
         f'</div>'
         f'<div class="qf-badges">{badges_html}</div>'
         f'</div>',
@@ -557,6 +580,7 @@ DEFAULT_FILTERS: Dict[str, Any] = {
     "search": "",
     "scan_tf": "5",
     "htf_tf": "60",
+    "use_stock_group": False,
     "group_sel": "High Alpha 1",
     "sort_by": "Percentage",
     "bo_period": "PD",
@@ -573,7 +597,7 @@ DEFAULT_FILTERS: Dict[str, Any] = {
     "time_start": 1430,
     "time_end": 1530,
     "use_ltp_flt": True,
-    "ltp_flt_val": 1000.0,
+    "ltp_flt_val": 1500.0,
     # Design / Columns
     "show_vt": False,
     "show_stock_tb": True,
@@ -644,13 +668,32 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
             max_lot = str(sf.get("max_lot", "300"))
 
         st.caption("Scan Settings")
-        g_list = list(STOCK_GROUPS.keys()) + ["All Groups"]
-        group_sel = st.selectbox(
+
+        def _on_toggle_stock_group() -> None:
+            if st.session_state.get("qtw_use_group"):
+                st.session_state["_fo_scope_choice"] = "Selected Group"
+                st.session_state["_spot_scope_choice"] = "Selected Group"
+                st.session_state["fo_scope_radio_grp"] = "Selected Group"
+                st.session_state["spot_scope_radio_grp"] = "Selected Group"
+
+        use_stock_group = st.checkbox(
             "Stock Group",
-            options=g_list,
-            index=g_list.index(sf["group_sel"]) if sf["group_sel"] in g_list else 0,
-            key="qtw_group",
+            value=bool(sf.get("use_stock_group", False)),
+            help="Turn ON to enable the Stock Group selector and automatically switch to 'Selected Group' scope alongside All F&O / All Spot.",
+            on_change=_on_toggle_stock_group,
+            key="qtw_use_group",
         )
+        if use_stock_group:
+            g_list = list(STOCK_GROUPS.keys()) + ["All Groups"]
+            group_sel = st.selectbox(
+                "Select Group",
+                options=g_list,
+                index=g_list.index(sf["group_sel"]) if sf["group_sel"] in g_list else 0,
+                help="Sector/alpha stock basket used when 'Selected Group' scope is active.",
+                key="qtw_group",
+            )
+        else:
+            group_sel = sf.get("group_sel", "High Alpha 1")
         c1, c2 = st.columns(2)
         scan_tf = c1.selectbox(
             "Scan TF",
@@ -789,6 +832,7 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
             "search": search,
             "scan_tf": scan_tf,
             "htf_tf": htf_tf,
+            "use_stock_group": use_stock_group,
             "group_sel": group_sel,
             "sort_by": sort_by,
             "bo_period": bo_period,
@@ -1139,6 +1183,8 @@ def _render_value_table(
         if htf_key not in htf_cache:
             if api_provider == "Upstox":
                 htf_cache[htf_key] = fetch_candles_upstox(sel_inst["upstox_key"], access_token, scan_tf=htf)
+            elif api_provider == "AliceBlue":
+                htf_cache[htf_key] = fetch_candles_aliceblue(sel_inst["aliceblue_key"], access_token, scan_tf=htf)
             else:
                 htf_cache[htf_key] = fetch_candles_definedge(sel_inst["definedge_key"], access_token, scan_tf=htf)
         df_htf = htf_cache.get(htf_key)
@@ -1148,6 +1194,8 @@ def _render_value_table(
             if b_htf_key not in htf_cache:
                 if api_provider == "Upstox":
                     htf_cache[b_htf_key] = fetch_candles_upstox(bench_inst["upstox_key"], access_token, scan_tf=htf)
+                elif api_provider == "AliceBlue":
+                    htf_cache[b_htf_key] = fetch_candles_aliceblue(bench_inst["aliceblue_key"], access_token, scan_tf=htf)
                 else:
                     htf_cache[b_htf_key] = fetch_candles_definedge(bench_inst["definedge_key"], access_token, scan_tf=htf)
             df_bench_htf = htf_cache.get(b_htf_key)
@@ -1245,6 +1293,11 @@ def _ensure_benchmark_candles(
                 bench_inst["upstox_key"], access_token,
                 scan_tf=scan_tf, bo_mode=bo_period, max_back_days=max_back_days,
             )
+        elif api_provider == "AliceBlue":
+            df_b = fetch_candles_aliceblue(
+                bench_inst["aliceblue_key"], access_token,
+                scan_tf=scan_tf, bo_mode=bo_period, max_back_days=max_back_days,
+            )
         else:
             df_b = fetch_candles_definedge(
                 bench_inst["definedge_key"], access_token,
@@ -1271,7 +1324,7 @@ def run_equity_index_scan(
     if not instruments:
         return pd.DataFrame()
 
-    key_field = "upstox_key" if api_provider == "Upstox" else "definedge_key"
+    key_field = _key_field(api_provider)
     all_keys = [i[key_field] for i in instruments]
     max_bd = max(int(sf["cr_back_days"]), int(sf["st_cr_back_days"]))
 
@@ -1324,7 +1377,7 @@ def run_equity_index_scan(
             if fetched_c:
                 candle_map.update(fetched_c)
                 st.session_state[c_store_key] = candle_map
-        elif fetch_live and cached_insts and len(cached_insts) <= 60 and api_provider == "Upstox" and sf["scan_tf"] != "D":
+        elif fetch_live and cached_insts and len(cached_insts) <= 60 and api_provider in ("Upstox", "AliceBlue") and sf["scan_tf"] != "D":
             # Fast incremental refresh: only today's forming candles (<1s instead of 20-30s)
             candle_map = fetch_intraday_update_batch(
                 cached_insts, candle_map, access_token,
@@ -1397,7 +1450,7 @@ def run_fo_qtrend_scan(
     if df_fo.empty:
         return pd.DataFrame()
 
-    key_field = "upstox_key" if api_provider == "Upstox" else "definedge_key"
+    key_field = _key_field(api_provider)
     all_keys = df_fo[key_field].dropna().unique().tolist()
     max_bd = max(int(sf["cr_back_days"]), int(sf["st_cr_back_days"]))
 
@@ -1445,6 +1498,7 @@ def run_fo_qtrend_scan(
                     "symbol": rec[key_field],
                     "upstox_key": rec["upstox_key"],
                     "definedge_key": rec["definedge_key"],
+                    "aliceblue_key": rec.get("aliceblue_key", rec["definedge_key"]),
                 }
                 for rec in batch_recs
             ]
@@ -1457,12 +1511,13 @@ def run_fo_qtrend_scan(
             if fetched_c:
                 fo_candle_map.update(fetched_c)
                 st.session_state["_fo_candles"] = fo_candle_map
-        elif fetch_live and cached_recs and len(cached_recs) <= 60 and api_provider == "Upstox" and sf["scan_tf"] != "D":
+        elif fetch_live and cached_recs and len(cached_recs) <= 60 and api_provider in ("Upstox", "AliceBlue") and sf["scan_tf"] != "D":
             insts = [
                 {
                     "symbol": rec[key_field],
                     "upstox_key": rec["upstox_key"],
                     "definedge_key": rec["definedge_key"],
+                    "aliceblue_key": rec.get("aliceblue_key", rec["definedge_key"]),
                 }
                 for rec in cached_recs
             ]
@@ -1566,8 +1621,26 @@ def _render_manual_upload(target_key: str, label: str, widget_key: str, success_
             st.rerun()
 
 
-is_client_view = has_secret("UPSTOX_ACCESS_TOKEN") or (
-    has_secret("DEFINEDGE_API_TOKEN") and has_secret("DEFINEDGE_API_SECRET")
+def _parse_aliceblue_callback(raw_url_or_code: str):
+    """Extract (auth_code, user_id) from a redirected AliceBlue URL or query string."""
+    txt = str(raw_url_or_code or "").strip()
+    if not txt:
+        return "", ""
+    if "authCode=" in txt or "authcode=" in txt:
+        qs = parse_qs(urlparse(txt).query if "://" in txt else txt.lstrip("?"))
+        # Case-insensitive lookup
+        q_low = {k.lower(): v for k, v in qs.items()}
+        ac = (q_low.get("authcode") or [""])[0].strip()
+        uid = (q_low.get("userid") or [""])[0].strip()
+        return ac, uid
+    return txt, ""
+
+
+is_client_view = (
+    has_secret("UPSTOX_ACCESS_TOKEN")
+    or has_secret("ALICEBLUE_USER_SESSION")
+    or ((has_secret("ALICEBLUE_APP_KEY") or has_secret("ALICEBLUE_APP_CODE")) and has_secret("ALICEBLUE_API_SECRET"))
+    or (has_secret("DEFINEDGE_API_TOKEN") and has_secret("DEFINEDGE_API_SECRET"))
 )
 
 if is_client_view:
@@ -1603,6 +1676,42 @@ if is_client_view:
                     st.session_state.pop("definedge_otp_token", None)
                     st.rerun()
             st.stop()
+    elif has_secret("ALICEBLUE_USER_SESSION"):
+        api_provider = "AliceBlue"
+        access_token = str(st.secrets["ALICEBLUE_USER_SESSION"]).strip()
+        ws_creds = {}
+    elif (has_secret("ALICEBLUE_APP_KEY") or has_secret("ALICEBLUE_APP_CODE")) and has_secret("ALICEBLUE_API_SECRET"):
+        api_provider = "AliceBlue"
+        ab_app = str(st.secrets.get("ALICEBLUE_APP_KEY") or st.secrets.get("ALICEBLUE_APP_CODE") or "").strip()
+        ab_sec = str(st.secrets["ALICEBLUE_API_SECRET"]).strip()
+        access_token = st.session_state.get("aliceblue_user_session", "")
+        ws_creds = {}
+
+        # Auto-capture ?authCode=...&userId=... when AliceBlue redirects back here
+        qp_low = {k.lower(): v for k, v in st.query_params.items()}
+        if not access_token and qp_low.get("authcode") and qp_low.get("userid"):
+            sess, msg = login_aliceblue_get_session(qp_low["userid"], qp_low["authcode"], ab_sec)
+            st.query_params.clear()
+            if sess:
+                st.session_state["aliceblue_user_session"] = sess["user_session"]
+                st.rerun()
+            else:
+                st.error(msg)
+
+        if not access_token:
+            render_header()
+            st.info("🔒 AliceBlue Authentication Required")
+            st.link_button("🔗 Login with AliceBlue", get_aliceblue_login_url(ab_app))
+            pasted = st.text_input("Or paste Redirect URL (if not redirected back here)", type="password").strip()
+            if pasted and st.button("Verify & Login"):
+                ac, uid = _parse_aliceblue_callback(pasted)
+                sess, msg = login_aliceblue_get_session(uid, ac, ab_sec)
+                if sess:
+                    st.session_state["aliceblue_user_session"] = sess["user_session"]
+                    st.rerun()
+                else:
+                    st.error(msg)
+            st.stop()
     else:
         api_provider = "Upstox"
         access_token = st.secrets.get("UPSTOX_ACCESS_TOKEN", "")
@@ -1616,8 +1725,18 @@ else:
     with st.sidebar:
         st.title("⚙️ Control Panel")
         creds = load_api_creds()
-        default_provider_idx = 1 if (creds.get("upstox_token") and not creds.get("definedge_session_key")) else 0
-        api_provider = st.radio("API Provider", ["Definedge", "Upstox"], index=default_provider_idx, horizontal=True)
+        if creds.get("aliceblue_session") and not (creds.get("definedge_session_key") or creds.get("upstox_token")):
+            default_provider_idx = 2
+        elif creds.get("upstox_token") and not creds.get("definedge_session_key"):
+            default_provider_idx = 1
+        else:
+            default_provider_idx = 0
+        api_provider = st.radio(
+            "API Provider",
+            ["Definedge", "Upstox", "AliceBlue"],
+            index=default_provider_idx,
+            horizontal=True,
+        )
 
         if api_provider == "Upstox":
             saved_tok = creds.get("upstox_token", "")
@@ -1626,6 +1745,76 @@ else:
             if access_token != saved_tok:
                 creds["upstox_token"] = access_token
                 save_api_creds(creds)
+        elif api_provider == "AliceBlue":
+            ws_creds = {}
+            saved_ab_app = creds.get("aliceblue_app_code", "")
+            saved_ab_sec = creds.get("aliceblue_api_secret", "")
+            saved_ab_sess = creds.get("aliceblue_session", "")
+
+            ab_app = st.text_input("AliceBlue App Key (appCode)", value=saved_ab_app, type="password").strip()
+            ab_sec = st.text_input("AliceBlue API Secret", value=saved_ab_sec, type="password").strip()
+
+            if ab_app != saved_ab_app or ab_sec != saved_ab_sec:
+                creds.update({
+                    "aliceblue_app_code": ab_app,
+                    "aliceblue_api_secret": ab_sec,
+                    "aliceblue_session": "",
+                })
+                save_api_creds(creds)
+                saved_ab_sess = ""
+
+            access_token = saved_ab_sess
+
+            # Auto-complete login when AliceBlue redirects to http://localhost:8502/?authCode=...&userId=...
+            qp_low = {k.lower(): v for k, v in st.query_params.items()}
+            if not access_token and ab_app and ab_sec and qp_low.get("authcode") and qp_low.get("userid"):
+                with st.spinner("Completing AliceBlue login..."):
+                    session_data, msg = login_aliceblue_get_session(qp_low["userid"], qp_low["authcode"], ab_sec)
+                st.query_params.clear()
+                if session_data:
+                    creds["aliceblue_session"] = session_data["user_session"]
+                    creds["aliceblue_user_id"] = session_data.get("client_id", qp_low["userid"])
+                    save_api_creds(creds)
+                    st.success("Connected to AliceBlue!")
+                    time.sleep(0.5)
+                    st.rerun()
+                else:
+                    st.error(msg)
+
+            if ab_app and ab_sec and not access_token:
+                st.link_button(
+                    "🔗 Login with AliceBlue",
+                    get_aliceblue_login_url(ab_app),
+                    use_container_width=True,
+                )
+                pasted = st.text_input(
+                    "Redirect URL (only if not auto-redirected)",
+                    value="",
+                    type="password",
+                    placeholder="http://localhost:8502/?authCode=...&userId=...",
+                ).strip()
+                if pasted and st.button("Verify & Login", use_container_width=True):
+                    ac, uid = _parse_aliceblue_callback(pasted)
+                    if not (ac and uid):
+                        st.error("Paste the full redirect URL containing both authCode and userId.")
+                    else:
+                        with st.spinner("Verifying AliceBlue session..."):
+                            session_data, msg = login_aliceblue_get_session(uid, ac, ab_sec)
+                        if session_data:
+                            creds["aliceblue_session"] = session_data["user_session"]
+                            creds["aliceblue_user_id"] = session_data.get("client_id", uid)
+                            save_api_creds(creds)
+                            st.success("Connected to AliceBlue!")
+                            time.sleep(0.5)
+                            st.rerun()
+                        else:
+                            st.error(msg)
+            elif access_token:
+                st.success("Connected to AliceBlue ✅")
+                if st.button("Logout of AliceBlue", use_container_width=True):
+                    creds["aliceblue_session"] = ""
+                    save_api_creds(creds)
+                    st.rerun()
         else:
             saved_dt = creds.get("definedge_token", "")
             saved_ds = creds.get("definedge_secret", "")
@@ -1826,20 +2015,33 @@ df_bench_scan = (
     else None
 )
 
+# Resolve active expiry pill for top header bar (cached, near-instant)
+header_target_exp = None
+strike_file_hdr = FILES["Strike_Selection"] if os.path.exists(FILES["Strike_Selection"]) else None
+if not fo_json_df.empty and os.path.exists(FILES["FO_Bhavcopy"]):
+    _, header_target_exp, _ = process_fo_bhavcopy(
+        FILES["FO_Bhavcopy"], fo_json_df,
+        target_expiry_index=target_expiry_idx,
+        strike_bhav_file=strike_file_hdr,
+        prev_bhav_file=None,
+        bo_mode=pre_sf["bo_period"],
+    )
+
 mode_label = "OHLCV Candles + LTP" if (use_candles and access_token) else "Bhavcopy / EOD"
 render_header(
     provider=api_provider,
     is_live=bool(access_token),
     data_mode=mode_label,
     bench_ok=bool(df_bench_scan is not None and not df_bench_scan.empty),
+    target_exp=header_target_exp,
 )
 
-tab_eq, tab_fo = st.tabs(
-    ["📈 Spot & Indices", "⚡ Options"],
+tab_fo, tab_eq = st.tabs(
+    ["⚡ Options", "📈 Spot & Indices"],
     key="main_section_tabs",
     on_change="rerun",
 )
-is_options_tab = st.session_state.get("main_section_tabs") == "⚡ Options"
+is_options_tab = (st.session_state.get("main_section_tabs") or "⚡ Options") == "⚡ Options"
 sf = render_filter_sidebar(show_options_controls=is_options_tab)
 
 # If user just changed TF / BO period / Back Days in sidebar, refresh benchmark immediately
@@ -1878,15 +2080,28 @@ with tab_eq:
             return
 
         if cur_sf["show_stock_tb"]:
-            spot_scope = st.radio(
-                "Spot Scope",
-                options=["Selected Group", "All Spot"],
-                index=0,
-                horizontal=True,
-                format_func=lambda x: f"Selected Group ({cur_sf['group_sel']})" if x == "Selected Group" else x,
-                key="spot_scope_radio",
-                label_visibility="collapsed",
-            )
+            if cur_sf.get("use_stock_group", False):
+                _spot_opts = ["All Spot", "Selected Group"]
+                _spot_saved = st.session_state.get("_spot_scope_choice", "Selected Group")
+                spot_scope = st.radio(
+                    "Spot Scope",
+                    options=_spot_opts,
+                    index=_spot_opts.index(_spot_saved) if _spot_saved in _spot_opts else 1,
+                    horizontal=True,
+                    format_func=lambda x: f"Selected Group ({cur_sf['group_sel']})" if x == "Selected Group" else x,
+                    on_change=lambda: st.session_state.__setitem__("_spot_scope_choice", st.session_state.get("spot_scope_radio_grp", "Selected Group")),
+                    key="spot_scope_radio_grp",
+                    label_visibility="collapsed",
+                )
+            else:
+                spot_scope = st.radio(
+                    "Spot Scope",
+                    options=["All Spot"],
+                    index=0,
+                    horizontal=True,
+                    key="spot_scope_radio_all",
+                    label_visibility="collapsed",
+                )
             use_spot_group = spot_scope == "Selected Group"
             if use_spot_group:
                 stock_syms = _get_group_symbols(cur_sf["group_sel"])
@@ -1905,7 +2120,7 @@ with tab_eq:
 
             loaded_spot_c = st.session_state.get("_candles_stocks", {})
             spot_ltp_map = st.session_state.get("_ltp_snap_stocks", {})
-            key_field = "upstox_key" if api_provider == "Upstox" else "definedge_key"
+            key_field = _key_field(api_provider)
             missing_spot = [i for i in stock_insts if i["symbol"] not in loaded_spot_c]
             if cur_sf.get("use_ltp_flt"):
                 min_l = float(cur_sf.get("ltp_flt_val", 0.0))
@@ -1998,15 +2213,28 @@ with tab_fo:
                 cur_sf = st.session_state.get("qt_filters", dict(DEFAULT_FILTERS))
                 fo_sf = dict(cur_sf, use_ltp_flt=False)
 
-                opt_scope = st.radio(
-                    "Options Scope",
-                    options=["Selected Group", "All F&O"],
-                    index=0,
-                    horizontal=True,
-                    format_func=lambda x: f"Selected Group ({fo_sf['group_sel']})" if x == "Selected Group" else x,
-                    key="fo_scope_radio",
-                    label_visibility="collapsed",
-                )
+                if fo_sf.get("use_stock_group", False):
+                    _fo_opts = ["All F&O", "Selected Group"]
+                    _fo_saved = st.session_state.get("_fo_scope_choice", "Selected Group")
+                    opt_scope = st.radio(
+                        "Options Scope",
+                        options=_fo_opts,
+                        index=_fo_opts.index(_fo_saved) if _fo_saved in _fo_opts else 1,
+                        horizontal=True,
+                        format_func=lambda x: f"Selected Group ({fo_sf['group_sel']})" if x == "Selected Group" else x,
+                        on_change=lambda: st.session_state.__setitem__("_fo_scope_choice", st.session_state.get("fo_scope_radio_grp", "Selected Group")),
+                        key="fo_scope_radio_grp",
+                        label_visibility="collapsed",
+                    )
+                else:
+                    opt_scope = st.radio(
+                        "Options Scope",
+                        options=["All F&O"],
+                        index=0,
+                        horizontal=True,
+                        key="fo_scope_radio_all",
+                        label_visibility="collapsed",
+                    )
                 use_group_scope = opt_scope == "Selected Group"
                 if use_group_scope and fo_sf["group_sel"] != "All Groups":
                     grp_syms = set(_get_group_symbols(fo_sf["group_sel"]))
@@ -2036,7 +2264,7 @@ with tab_fo:
                 st.session_state["_fo_loaded_once"] = True
                 exp_str = target_exp.strftime("%d-%b-%Y") if target_exp is not None else ""
 
-                key_field = "upstox_key" if api_provider == "Upstox" else "definedge_key"
+                key_field = _key_field(api_provider)
                 loaded_c = st.session_state.get("_fo_candles", {})
                 scoped_keys = scoped_df[key_field].dropna().unique().tolist()
                 loaded_cnt = sum(1 for k in scoped_keys if k in loaded_c)
@@ -2046,15 +2274,6 @@ with tab_fo:
                 ]
 
                 fc1, fc2 = st.columns([3.8, 2.2], vertical_alignment="center")
-                expiry_pill_html = ""
-                if target_exp is not None:
-                    exp_date = pd.to_datetime(target_exp).date()
-                    days_left = max(0, (exp_date - get_ist_now().date()).days)
-                    expiry_pill_html = (
-                        f'<span class="qf-pill qf-pill-mode" style="gap:8px;">'
-                        f'<span class="qf-dte-chip">{days_left} DTE</span>'
-                        f'<span>📅 {exp_str}</span></span>'
-                    )
                 missing_hint = (
                     f' · <span style="color:{THEME["kpi_blue"]};font-weight:600;">Click Load All to populate {len(missing_recs)} remaining rows</span>'
                     if (access_token and missing_recs)
@@ -2062,7 +2281,6 @@ with tab_fo:
                 )
                 fc1.markdown(
                     f'<div class="qf-meta-row">'
-                    f'{expiry_pill_html}'
                     f'<span>TF: <strong>{fo_sf["scan_tf"]}</strong> · '
                     f'BO ({fo_sf["bo_period"]}, ≥{fo_sf["bo_candle_size"]:.2f}% body) · '
                     f'Candles loaded: <strong>{loaded_cnt}/{len(scoped_keys)}</strong>{missing_hint}</span>'
@@ -2085,6 +2303,7 @@ with tab_fo:
                                 "symbol": rec[key_field],
                                 "upstox_key": rec["upstox_key"],
                                 "definedge_key": rec["definedge_key"],
+                                "aliceblue_key": rec.get("aliceblue_key", rec["definedge_key"]),
                             }
                             for rec in batch_recs
                         ]

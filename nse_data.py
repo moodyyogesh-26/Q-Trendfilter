@@ -372,8 +372,10 @@ def download_nse_json() -> Tuple[bool, str]:
 
     with gzip.GzipFile(fileobj=io.BytesIO(response.content)) as gz:
         data = json.load(gz)
-    with open(NSE_JSON_PATH, "w", encoding="utf-8") as f:
+    tmp_path = f"{NSE_JSON_PATH}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(data, f)
+    os.replace(tmp_path, NSE_JSON_PATH)
     save_meta("NSE_JSON", get_ist_now().strftime("%Y-%m-%d"))
     st.cache_data.clear()
     return True, "Successfully updated NSE.json!"
@@ -468,6 +470,7 @@ def resolve_stock_instruments(symbols: List[str], eq_df: pd.DataFrame) -> List[D
                 "exchange": "NSE",
                 "upstox_key": str(matched_row["instrument_key"]),
                 "definedge_key": f"NSE|{matched_row['exchange_token']}",
+                "aliceblue_key": f"NSE|{matched_row['exchange_token']}",
                 "exchange_token": str(matched_row["exchange_token"]),
             })
             seen.add(sym_u)
@@ -499,6 +502,7 @@ def resolve_index_instruments(idx_df: pd.DataFrame) -> List[Dict[str, str]]:
                 "exchange": "NSE",
                 "upstox_key": str(matched_row["instrument_key"]),
                 "definedge_key": f"NSE|{matched_row['exchange_token']}",
+                "aliceblue_key": f"NSE::index|{matched_row['exchange_token']}",
                 "exchange_token": str(matched_row["exchange_token"]),
             })
     return resolved
@@ -524,6 +528,7 @@ def resolve_benchmark_instrument(idx_df: pd.DataFrame) -> Optional[Dict[str, str
                 "exchange": "NSE",
                 "upstox_key": str(row["instrument_key"]),
                 "definedge_key": f"NSE|{row['exchange_token']}",
+                "aliceblue_key": f"NSE::index|{row['exchange_token']}",
                 "exchange_token": str(row["exchange_token"]),
             }
     return None
@@ -798,6 +803,7 @@ def _process_fo_bhavcopy_cached(
             "lot_size": "Lot Size",
         })
         final_df["definedge_key"] = "NFO|" + final_df["exchange_token"].astype(str)
+        final_df["aliceblue_key"] = "NFO|" + final_df["exchange_token"].astype(str)
         if "Lot Size" not in final_df.columns:
             final_df["Lot Size"] = 0
         else:
