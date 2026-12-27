@@ -109,8 +109,8 @@ THEMES = {
         "mode_text": "#1e40af",
         "dte_bg": "#dbeafe",
         "dte_text": "#1d4ed8",
-        "green_bg": "rgba(16, 185, 129, 0.22)",
-        "red_bg": "rgba(239, 68, 68, 0.22)",
+        "green_bg": "rgba(16, 185, 129, 0.12)",
+        "red_bg": "rgba(239, 68, 68, 0.12)",
         "gray_bg": "rgba(148, 163, 184, 0.20)",
         "yellow_bg": "rgba(250, 204, 21, 0.45)",
         "purple_bg": "rgba(168, 85, 247, 0.28)",
@@ -140,8 +140,8 @@ THEMES = {
         "mode_text": "#93c5fd",
         "dte_bg": "#1e3a8a",
         "dte_text": "#bfdbfe",
-        "green_bg": "rgba(16, 185, 129, 0.30)",
-        "red_bg": "rgba(239, 68, 68, 0.30)",
+        "green_bg": "rgba(16, 185, 129, 0.18)",
+        "red_bg": "rgba(239, 68, 68, 0.18)",
         "gray_bg": "rgba(148, 163, 184, 0.22)",
         "yellow_bg": "rgba(250, 204, 21, 0.38)",
         "purple_bg": "rgba(168, 85, 247, 0.35)",
@@ -788,17 +788,17 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
 
         st.markdown("---")
         st.caption("Filter Settings")
-        hl_st_cr = st.checkbox(
-            "Recent Time Highlight (DX-Trend)",
-            value=bool(sf["hl_st_cr"]),
-            help="ON = Yellow highlight recent DX-Trend time; OFF = T-Zero time (5m ≤ 15m, 15m ≤ 30m).",
-            key="qtw_hl_dx",
-        )
         use_st_flt = st.checkbox(
             "Show Only +/- DX-Trend",
             value=bool(sf["use_st_flt"]),
             help="Only show symbols where price is above both Supertrends or below both Supertrends.",
             key="qtw_st_flt",
+        )
+        hl_st_cr = st.checkbox(
+            "Recent Time Highlight (DX-Trend)",
+            value=bool(sf["hl_st_cr"]),
+            help="ON = Yellow highlight recent DX-Trend time; OFF = T-Zero time (5m ≤ 15m, 15m ≤ 30m).",
+            key="qtw_hl_dx",
         )
 
         if not show_options_controls:
@@ -2620,7 +2620,7 @@ else:
 
         st.markdown("---")
         st.header("Auto Refresh")
-        auto_refresh = st.checkbox("Enable Auto-Refresh", value=False)
+        auto_refresh = st.checkbox("Enable Auto-Refresh", value=True)
         refresh_interval = st.slider("Refresh Interval (sec)", min_value=15, max_value=180, value=60)
 
 
@@ -2665,11 +2665,9 @@ if not fo_json_df.empty and os.path.exists(FILES["FO_Bhavcopy"]):
         bo_mode=pre_sf["bo_period"],
     )
 
-mode_label = "OHLCV Candles + LTP" if (use_candles and access_token) else "Bhavcopy / EOD"
 render_header(
     provider=api_provider,
     is_live=bool(access_token),
-    data_mode=mode_label,
     bench_ok=bool(df_bench_scan is not None and not df_bench_scan.empty),
     target_exp=header_target_exp,
 )
