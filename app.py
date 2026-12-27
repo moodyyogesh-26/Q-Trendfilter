@@ -112,7 +112,7 @@ THEMES = {
         "green_bg": "rgba(16, 185, 129, 0.12)",
         "red_bg": "rgba(239, 68, 68, 0.12)",
         "gray_bg": "rgba(148, 163, 184, 0.20)",
-        "yellow_bg": "rgba(250, 204, 21, 0.45)",
+        "yellow_bg": "rgba(250, 204, 21, 0.24)",
         "purple_bg": "rgba(168, 85, 247, 0.28)",
         "kpi_green": "#059669",
         "kpi_red": "#dc2626",
@@ -143,7 +143,7 @@ THEMES = {
         "green_bg": "rgba(16, 185, 129, 0.18)",
         "red_bg": "rgba(239, 68, 68, 0.18)",
         "gray_bg": "rgba(148, 163, 184, 0.22)",
-        "yellow_bg": "rgba(250, 204, 21, 0.38)",
+        "yellow_bg": "rgba(250, 204, 21, 0.24)",
         "purple_bg": "rgba(168, 85, 247, 0.35)",
         "kpi_green": "#34d399",
         "kpi_red": "#f87171",
@@ -599,7 +599,7 @@ def render_header(
         f'<div class="qf-topbar">'
         f'<div>'
         f'<div class="qf-title">Q-Trend Filter</div>'
-        f'<div class="qf-subtitle">Multi-Asset Quad Trend Scanner v2.0 · ST / RSI / OBV / RS · Options · Spot &amp; Indices</div>'
+        f'<div class="qf-subtitle">Real-Time Quad Trend, Momentum &amp; Breakout Radar · Live Spot, Indices &amp; Options</div>'
         f'</div>'
         f'<div class="qf-badges">{badges_html}</div>'
         f'</div>',
@@ -729,6 +729,16 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
             )
         else:
             group_sel = sf.get("group_sel", "High Alpha 1")
+        if not show_options_controls:
+            lt1, lt2 = st.columns([1.0, 1.1], vertical_alignment="center")
+            use_ltp_flt = lt1.checkbox("LTP Abv", value=bool(sf["use_ltp_flt"]), key="qtw_flt_ltp")
+            ltp_flt_val = lt2.number_input(
+                "Min LTP", value=float(sf["ltp_flt_val"]), step=50.0,
+                label_visibility="collapsed", key="qtw_ltp_val",
+            )
+        else:
+            use_ltp_flt = bool(sf["use_ltp_flt"])
+            ltp_flt_val = float(sf["ltp_flt_val"])
         ht1, ht2 = st.columns([1.25, 0.95], vertical_alignment="center")
         preload_htf = ht1.checkbox(
             "Preload HTF",
@@ -801,17 +811,6 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
             key="qtw_hl_dx",
         )
 
-        if not show_options_controls:
-            lt1, lt2 = st.columns([1.0, 1.1], vertical_alignment="center")
-            use_ltp_flt = lt1.checkbox("LTP Abv", value=bool(sf["use_ltp_flt"]), key="qtw_flt_ltp")
-            ltp_flt_val = lt2.number_input(
-                "Min LTP", value=float(sf["ltp_flt_val"]), step=50.0,
-                label_visibility="collapsed", key="qtw_ltp_val",
-            )
-        else:
-            use_ltp_flt = bool(sf["use_ltp_flt"])
-            ltp_flt_val = float(sf["ltp_flt_val"])
-
         use_rsi_flt = st.checkbox(
             "RSI B/w (Purple Highlight)",
             value=bool(sf["use_rsi_flt"]),
@@ -859,16 +858,11 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
             key="qtw_fill",
         )
 
-        if show_options_controls:
-            st.caption("F&O Scrip Columns")
-            sc1, sc2, sc3 = st.columns(3)
-            chk_tv = sc1.checkbox("TV", value=bool(sf["chk_tv"]), key="qtw_tv")
-            chk_tp = sc2.checkbox("TP", value=bool(sf["chk_tp"]), key="qtw_tp")
-            chk_broker = sc3.checkbox("Broker", value=bool(sf["chk_broker"]), key="qtw_broker")
-        else:
-            chk_tv = bool(sf["chk_tv"])
-            chk_tp = bool(sf["chk_tp"])
-            chk_broker = bool(sf["chk_broker"])
+        st.caption("Scrip Columns", help="TV: Tradingview Scrip · TP: Trade Point Scrip · Broker: Broker Scrip")
+        sc1, sc2, sc3 = st.columns(3)
+        chk_tv = sc1.checkbox("TV", value=bool(sf["chk_tv"]), key="qtw_tv")
+        chk_tp = sc2.checkbox("TP", value=bool(sf["chk_tp"]), key="qtw_tp")
+        chk_broker = sc3.checkbox("Broker", value=bool(sf["chk_broker"]), key="qtw_broker")
 
         st.session_state["qt_filters"] = {
             "search": search,
@@ -993,13 +987,12 @@ def _build_display_frame(df_raw: pd.DataFrame, sf: Dict[str, Any], include_fo_co
     if sf["show_bo_col"]:
         disp[bo_col] = df["BO"]
 
-    if include_fo_cols:
-        if sf["chk_tv"] and "Tradingview Scrip" in df.columns:
-            disp["Tradingview Scrip"] = df["Tradingview Scrip"]
-        if sf["chk_tp"] and "Trade Point Scrip" in df.columns:
-            disp["Trade Point Scrip"] = df["Trade Point Scrip"]
-        if sf["chk_broker"] and "Broker Scrip" in df.columns:
-            disp["Broker Scrip"] = df["Broker Scrip"]
+    if sf["chk_tv"] and "Tradingview Scrip" in df.columns:
+        disp["Tradingview Scrip"] = df["Tradingview Scrip"]
+    if sf["chk_tp"] and "Trade Point Scrip" in df.columns:
+        disp["Trade Point Scrip"] = df["Trade Point Scrip"]
+    if sf["chk_broker"] and "Broker Scrip" in df.columns:
+        disp["Broker Scrip"] = df["Broker Scrip"]
 
     col_map = {"dx_col": dx_col, "tz_col": tz_col, "bo_col": bo_col}
     return disp, df, col_map
@@ -2021,6 +2014,10 @@ def run_equity_index_scan(
         row["upstox_key"] = inst.get("upstox_key", "")
         row["definedge_key"] = inst.get("definedge_key", "")
         row["aliceblue_key"] = inst.get("aliceblue_key", "")
+        if cache_label == "stocks":
+            row["Tradingview Scrip"] = f"NSE:{sym},"
+            row["Trade Point Scrip"] = f"{sym}-EQ"
+            row["Broker Scrip"] = f"{sym} EQ"
         rows.append(row)
 
     if len(analysis_cache) > 1500:
