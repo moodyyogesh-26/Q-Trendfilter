@@ -730,12 +730,17 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
         else:
             group_sel = sf.get("group_sel", "High Alpha 1")
         if not show_options_controls:
-            lt1, lt2 = st.columns([1.0, 1.1], vertical_alignment="center")
+            lt1, lt2 = st.columns([1.25, 0.95], vertical_alignment="center")
             use_ltp_flt = lt1.checkbox("LTP Abv", value=bool(sf["use_ltp_flt"]), key="qtw_flt_ltp")
-            ltp_flt_val = lt2.number_input(
-                "Min LTP", value=float(sf["ltp_flt_val"]), step=50.0,
-                label_visibility="collapsed", key="qtw_ltp_val",
-            )
+            _ltp_default = f"{float(sf['ltp_flt_val']):g}"
+            _ltp_raw = lt2.text_input(
+                "Min LTP", value=_ltp_default,
+                label_visibility="collapsed", key="qtw_ltp_val_txt",
+            ).strip()
+            try:
+                ltp_flt_val = float(_ltp_raw) if _ltp_raw else 0.0
+            except ValueError:
+                ltp_flt_val = float(sf["ltp_flt_val"])
         else:
             use_ltp_flt = bool(sf["use_ltp_flt"])
             ltp_flt_val = float(sf["ltp_flt_val"])
