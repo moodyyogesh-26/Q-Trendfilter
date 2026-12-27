@@ -729,6 +729,21 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
             )
         else:
             group_sel = sf.get("group_sel", "High Alpha 1")
+        ht1, ht2 = st.columns([1.25, 0.95], vertical_alignment="center")
+        preload_htf = ht1.checkbox(
+            "Preload HTF",
+            value=bool(sf.get("preload_htf", False)),
+            help="Loads HTF candles for all visible rows so hovering any Symbol shows both Chart TF & HTF instantly (resampled in RAM for 15/30/60, disk-cached for D).",
+            key="qtw_preload_htf",
+        )
+        htf_tf = ht2.selectbox(
+            "HTF",
+            options=HTF_OPTIONS,
+            index=HTF_OPTIONS.index(sf["htf_tf"]) if sf["htf_tf"] in HTF_OPTIONS else 2,
+            help="Higher Timeframe shown in the hover Q-Trend Value Table card.",
+            label_visibility="collapsed",
+            key="qtw_htf",
+        )
         c1, c2 = st.columns(2)
         scan_tf = c1.selectbox(
             "Scan TF",
@@ -825,21 +840,6 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
             show_stock_tb = bool(sf["show_stock_tb"])
             show_idx_tb = bool(sf["show_idx_tb"])
         show_vt = False
-        ht1, ht2 = st.columns([1.25, 0.95], vertical_alignment="center")
-        preload_htf = ht1.checkbox(
-            "Preload HTF",
-            value=bool(sf.get("preload_htf", False)),
-            help="Loads HTF candles for all visible rows so hovering any Symbol shows both Chart TF & HTF instantly (resampled in RAM for 15/30/60, disk-cached for D).",
-            key="qtw_preload_htf",
-        )
-        htf_tf = ht2.selectbox(
-            "HTF",
-            options=HTF_OPTIONS,
-            index=HTF_OPTIONS.index(sf["htf_tf"]) if sf["htf_tf"] in HTF_OPTIONS else 2,
-            help="Higher Timeframe shown in the hover Q-Trend Value Table card.",
-            label_visibility="collapsed",
-            key="qtw_htf",
-        )
 
         c_a, c_b = st.columns(2)
         show_ltp = c_a.checkbox("Show LTP", value=bool(sf["show_ltp"]), key="qtw_ltp")
