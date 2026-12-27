@@ -324,17 +324,171 @@ def _normalize_candles(df_candles: pd.DataFrame) -> pd.DataFrame:
     return df[cols]
 
 
+def _ts_to_epoch_ns(ts_series: pd.Series) -> np.ndarray:
+    """Convert any pandas datetime Series (s/ms/us/ns, naive or tz-aware) to UTC epoch nanoseconds."""
+    if len(ts_series) == 0:
+        return np.array([], dtype=np.int64)
+    if not pd.api.types.is_datetime64_any_dtype(ts_series.dtype):
+        ts_series = pd.to_datetime(ts_series)
+    return ts_series.dt.as_unit("ns").astype("int64").to_numpy()
+
+
 def _align_benchmark_close(ts_series: pd.Series, df_bench: Optional[pd.DataFrame]) -> np.ndarray:
-    """Align benchmark (NSE:NIFTY) close prices to a symbol's timestamps (asof backward)."""
+    """Align benchmark (NSE:NIFTY) close prices to a symbol's timestamps (asof backward via searchsorted)."""
     n = len(ts_series)
     if df_bench is None or df_bench.empty or n == 0:
         return np.full(n, np.nan, dtype=float)
-    b = _normalize_candles(df_bench)[["timestamp", "close"]].rename(columns={"close": "b_close"})
-    if b.empty:
+    b_ts_ns = _ts_to_epoch_ns(df_bench["timestamp"])
+    b_c = df_bench["close"].to_numpy(dtype=float)
+    if len(b_ts_ns) == 0:
         return np.full(n, np.nan, dtype=float)
-    left = pd.DataFrame({"timestamp": ts_series.reset_index(drop=True)})
-    merged = pd.merge_asof(left.sort_values("timestamp"), b.sort_values("timestamp"), on="timestamp", direction="backward")
-    return merged["b_close"].to_numpy(dtype=float)
+    if len(b_ts_ns) > 1 and np.any(b_ts_ns[1:] < b_ts_ns[:-1]):
+        order = np.argsort(b_ts_ns)
+        b_ts_ns = b_ts_ns[order]
+        b_c = b_c[order]
+    s_ts_ns = _ts_to_epoch_ns(ts_series)
+    idx = np.searchsorted(b_ts_ns, s_ts_ns, side="right") - 1
+    out = np.full(n, np.nan, dtype=float)
+    valid = idx >= 0
+    if np.any(valid):
+        out[valid] = b_c[idx[valid]]
+    return out
+
+
+def fast_resample_ohlcv(df: pd.DataFrame, target_tf: str) -> pd.DataFrame:
+    """Ultra-fast vectorized numpy OHLCV resample aligned to 09:15 IST regular session."""
+    cols = ["timestamp", "open", "high", "low", "close", "volume"]
+    if df is None or df.empty:
+        return pd.DataFrame(columns=cols)
+    if target_tf == "D":
+        # Fast daily aggregation via epoch-day bucket in IST (+05:30 = 19800s)
+        ts_ns = _ts_to_epoch_ns(df["timestamp"])
+        day_id = (ts_ns // 1_000_000_000 + 19800) // 86400
+        _, starts = np.unique(day_id, return_index=True)
+        o = df["open"].to_numpy(dtype=float)
+        h = df["high"].to_numpy(dtype=float)
+        l = df["low"].to_numpy(dtype=float)
+        c = df["close"].to_numpy(dtype=float)
+        v = df["volume"].to_numpy(dtype=float) if "volume" in df.columns else np.zeros(len(o), dtype=float)
+        ends = np.r_[starts[1:], len(o)] - 1
+        b_ts = pd.to_datetime((day_id[starts] * 86400 - 19800) * 1_000_000_000, utc=True).tz_convert(IST)
+        return pd.DataFrame({
+            "timestamp": b_ts,
+            "open": o[starts],
+            "high": np.maximum.reduceat(h, starts),
+            "low": np.minimum.reduceat(l, starts),
+            "close": c[ends],
+            "volume": np.add.reduceat(np.nan_to_num(v, nan=0.0), starts),
+        })
+
+    tf_sec = int(target_tf) * 60
+    ts_ns = _ts_to_epoch_ns(df["timestamp"])
+    ts_sec = ts_ns // 1_000_000_000
+    ist_sec = ts_sec + 19800
+    sec_in_day = ist_sec % 86400
+    # Regular NSE session: 09:15:00 (33300s) .. 15:29:59 (55799s)
+    mask = (sec_in_day >= 33300) & (sec_in_day <= 55799)
+    if not np.all(mask):
+        ts_sec = ts_sec[mask]
+        ist_sec = ist_sec[mask]
+        sec_in_day = sec_in_day[mask]
+        o = df["open"].to_numpy(dtype=float)[mask]
+        h = df["high"].to_numpy(dtype=float)[mask]
+        l = df["low"].to_numpy(dtype=float)[mask]
+        c = df["close"].to_numpy(dtype=float)[mask]
+        v = (df["volume"].to_numpy(dtype=float) if "volume" in df.columns else np.zeros(len(mask), dtype=float))[mask]
+    else:
+        o = df["open"].to_numpy(dtype=float)
+        h = df["high"].to_numpy(dtype=float)
+        l = df["low"].to_numpy(dtype=float)
+        c = df["close"].to_numpy(dtype=float)
+        v = df["volume"].to_numpy(dtype=float) if "volume" in df.columns else np.zeros(len(o), dtype=float)
+
+    if len(o) == 0:
+        return pd.DataFrame(columns=cols)
+
+    day_id = ist_sec // 86400
+    bucket_in_day = (sec_in_day - 33300) // tf_sec
+    bucket_key = day_id * 1000 + bucket_in_day
+    # Input from broker cache is already sorted by timestamp; guard just in case
+    if len(bucket_key) > 1 and np.any(bucket_key[1:] < bucket_key[:-1]):
+        order = np.argsort(bucket_key, kind="mergesort")
+        bucket_key = bucket_key[order]
+        day_id = day_id[order]
+        bucket_in_day = bucket_in_day[order]
+        o, h, l, c, v = o[order], h[order], l[order], c[order], v[order]
+
+    change = np.empty(len(bucket_key), dtype=bool)
+    change[0] = True
+    change[1:] = bucket_key[1:] != bucket_key[:-1]
+    starts = np.flatnonzero(change)
+    ends = np.r_[starts[1:], len(bucket_key)] - 1
+    b_ist_sec = day_id[starts] * 86400 + 33300 + bucket_in_day[starts] * tf_sec
+    b_ts = pd.to_datetime((b_ist_sec - 19800) * 1_000_000_000, utc=True).tz_convert(IST)
+    return pd.DataFrame({
+        "timestamp": b_ts,
+        "open": o[starts],
+        "high": np.maximum.reduceat(h, starts),
+        "low": np.minimum.reduceat(l, starts),
+        "close": c[ends],
+        "volume": np.add.reduceat(np.nan_to_num(v, nan=0.0), starts),
+    })
+
+
+def compute_vt_metrics_fast(
+    df_in: Optional[pd.DataFrame],
+    bench_ts_ns: Optional[np.ndarray],
+    bench_close: Optional[np.ndarray],
+) -> Dict[str, Any]:
+    """Zero-copy fast Value Table metrics using pre-indexed numpy benchmark arrays."""
+    if df_in is None or df_in.empty:
+        return {"ok": False}
+    h = df_in["high"].to_numpy(dtype=float)
+    l = df_in["low"].to_numpy(dtype=float)
+    c = df_in["close"].to_numpy(dtype=float)
+    v = df_in["volume"].to_numpy(dtype=float) if "volume" in df_in.columns else np.zeros(len(c), dtype=float)
+
+    _, st1_dir = compute_supertrend(h, l, c, ST_MULT_FAST, ST_LEN)
+    _, st3_dir = compute_supertrend(h, l, c, ST_MULT_SLOW, ST_LEN)
+    rsi = compute_rsi(c, RSI_LEN)
+    obv, obv50, has_vol = compute_obv(c, v)
+
+    if bench_ts_ns is not None and bench_close is not None and len(bench_ts_ns) > 0:
+        s_ts_ns = _ts_to_epoch_ns(df_in["timestamp"])
+        idx = np.searchsorted(bench_ts_ns, s_ts_ns, side="right") - 1
+        b_close = np.full(len(c), np.nan, dtype=float)
+        valid = idx >= 0
+        if np.any(valid):
+            b_close[valid] = bench_close[idx[valid]]
+        rs = np.where((~np.isnan(b_close)) & (b_close != 0), c / b_close, 1.0)
+    else:
+        rs = np.ones(len(c), dtype=float)
+    rs50 = compute_sma(rs, RS_SMA_LEN)
+
+    t1 = 1 if st3_dir[-1] == -1 else -1
+    t2 = 1 if st1_dir[-1] == -1 else -1
+    st_state = 1 if (t1 == 1 and t2 == 1) else (-1 if (t1 == -1 and t2 == -1) else 0)
+    last_rsi = 50.0 if np.isnan(rsi[-1]) else float(rsi[-1])
+    last_obv = 0.0 if np.isnan(obv[-1]) else float(obv[-1])
+    last_obv50 = 0.0 if np.isnan(obv50[-1]) else float(obv50[-1])
+    last_rs = 1.0 if np.isnan(rs[-1]) else float(rs[-1])
+    last_rs50 = 1.0 if np.isnan(rs50[-1]) else float(rs50[-1])
+
+    return {
+        "ok": True,
+        "st_text": "Bull" if t1 == 1 else "Bear",
+        "st_state": st_state,
+        "rsi_val": round(last_rsi, 2),
+        "rsi_text": f"Bull ({last_rsi:.2f})" if last_rsi > RSI_LEVEL else f"Bear ({last_rsi:.2f})",
+        "rsi_bull": last_rsi > RSI_LEVEL,
+        "obv_val": last_obv,
+        "obv_bull": (last_obv > last_obv50) if has_vol else True,
+        "obv_text": format_obv_value(last_obv, last_obv50) if has_vol else "N/A (No Vol)",
+        "has_vol": has_vol,
+        "rs_val": round(last_rs, 4),
+        "rs_bull": last_rs > last_rs50,
+        "rs_text": f"Bull ({last_rs:.4f})" if last_rs > last_rs50 else f"Bear ({last_rs:.4f})",
+    }
 
 
 def _period_key(dt: datetime, mode: str) -> Tuple[int, ...]:
@@ -717,6 +871,13 @@ def analyze_symbol_from_candles(
         and not np.isnan(rs_sma_arr[-1])
         and rs_arr[-1] > rs_sma_arr[-1]
     )
+    vt_t1 = 1 if int(st3_dir[-1]) == -1 else -1
+    vt_t2 = 1 if int(st1_dir[-1]) == -1 else -1
+    vt_st_state = 1 if (vt_t1 == 1 and vt_t2 == 1) else (-1 if (vt_t1 == -1 and vt_t2 == -1) else 0)
+    vt_last_rsi = 50.0 if np.isnan(rsi_arr[-1]) else float(rsi_arr[-1])
+    vt_last_obv = 0.0 if np.isnan(obv_arr[-1]) else float(obv_arr[-1])
+    vt_last_obv50 = 0.0 if np.isnan(obv_sma_arr[-1]) else float(obv_sma_arr[-1])
+    vt_last_rs = 1.0 if np.isnan(rs_arr[-1]) else float(rs_arr[-1])
 
     return {
         "Symbol": symbol,
@@ -732,6 +893,13 @@ def analyze_symbol_from_candles(
         "st_fast_dir": int(st1_dir[-1]),
         "st_slow_dir": int(st3_dir[-1]),
         "rs_bull": rs_last_bull,
+        "vt_st_text": "Bull" if vt_t1 == 1 else "Bear",
+        "vt_st_state": vt_st_state,
+        "vt_rsi_text": f"Bull ({vt_last_rsi:.2f})" if vt_last_rsi > RSI_LEVEL else f"Bear ({vt_last_rsi:.2f})",
+        "vt_rsi_bull": bool(vt_last_rsi > RSI_LEVEL),
+        "vt_obv_text": format_obv_value(vt_last_obv, vt_last_obv50) if has_vol else "N/A (No Vol)",
+        "vt_obv_bull": bool(vt_last_obv > vt_last_obv50) if has_vol else True,
+        "vt_rs_text": f"Bull ({vt_last_rs:.4f})" if rs_last_bull else f"Bear ({vt_last_rs:.4f})",
         "DX-Trend": dx_str,
         "dx_time_ms": int(ret_st_cr_ms) if dx_str else 0,
         "dx_dir": int(ret_st_cr_dir),

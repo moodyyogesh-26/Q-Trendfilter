@@ -529,6 +529,16 @@ def _load_disk_candle(
         return None, False
 
 
+def load_disk_candle_if_exists(provider: str, scan_tf: str, key: str) -> Optional[pd.DataFrame]:
+    """Read cached candle DataFrame from disk without any network calls."""
+    if not key:
+        return None
+    df, _ = _load_disk_candle(provider, scan_tf, key, min_lookback_days=0)
+    if df is not None and not df.empty:
+        return df
+    return None
+
+
 def _save_disk_candle(
     provider: str,
     scan_tf: str,

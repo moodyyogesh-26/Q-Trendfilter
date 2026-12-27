@@ -7,6 +7,8 @@ Q-Trend Scanner v2.0 Pine Script v6 logic for Spot & Indices and Options.
 
 from __future__ import annotations
 
+import html as html_lib
+import json
 import os
 import time
 from datetime import datetime, timedelta
@@ -25,9 +27,11 @@ from broker_api import (
     fetch_intraday_update_batch,
     fetch_ltp,
     get_aliceblue_login_url,
+    load_disk_candle_if_exists,
     login_aliceblue_get_session,
     login_definedge_step1,
     login_definedge_step2,
+    resample_ohlcv,
 )
 
 
@@ -65,9 +69,12 @@ from qtrend import (
     SCAN_TF_OPTIONS,
     SORT_OPTIONS,
     STOCK_GROUPS,
+    _ts_to_epoch_ns,
     analyze_symbol_from_candles,
     analyze_symbol_from_ohlc,
     compute_value_table_metrics,
+    compute_vt_metrics_fast,
+    fast_resample_ohlcv,
     sort_scanner_df,
 )
 
@@ -224,7 +231,7 @@ def inject_theme_css(theme_mode: str) -> None:
         opacity: 0 !important;
         pointer-events: none !important;
     }}
-    @media (min-width: 992px) {{
+    @media (min-width: 700px) {{
         body:not(:has(#qf-filter-toggle-cb:checked)):has(.st-key-right_filter_sidebar) .block-container {{
             padding-right: 340px !important;
         }}
@@ -627,6 +634,7 @@ DEFAULT_FILTERS: Dict[str, Any] = {
     "ltp_flt_val": 1500.0,
     # Design / Columns
     "show_vt": False,
+    "preload_htf": False,
     "show_stock_tb": True,
     "show_idx_tb": False,
     "show_ltp": True,
@@ -813,18 +821,25 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
             d1, d2 = st.columns(2)
             show_stock_tb = d1.checkbox("Stocks Table", value=bool(sf["show_stock_tb"]), key="qtw_tb_stock")
             show_idx_tb = d2.checkbox("Indices Table", value=bool(sf["show_idx_tb"]), key="qtw_tb_idx")
-            vt1, vt2 = st.columns([1.2, 0.9], vertical_alignment="center")
-            show_vt = vt1.checkbox("Value Table (HTF)", value=bool(sf["show_vt"]), key="qtw_show_vt")
-            htf_tf = vt2.selectbox(
-                "HTF", options=HTF_OPTIONS,
-                index=HTF_OPTIONS.index(sf["htf_tf"]) if sf["htf_tf"] in HTF_OPTIONS else 2,
-                label_visibility="collapsed", key="qtw_htf",
-            )
         else:
             show_stock_tb = bool(sf["show_stock_tb"])
             show_idx_tb = bool(sf["show_idx_tb"])
-            show_vt = bool(sf["show_vt"])
-            htf_tf = str(sf["htf_tf"])
+        show_vt = False
+        ht1, ht2 = st.columns([1.25, 0.95], vertical_alignment="center")
+        preload_htf = ht1.checkbox(
+            "Preload HTF",
+            value=bool(sf.get("preload_htf", False)),
+            help="Loads HTF candles for all visible rows so hovering any Symbol shows both Chart TF & HTF instantly (resampled in RAM for 15/30/60, disk-cached for D).",
+            key="qtw_preload_htf",
+        )
+        htf_tf = ht2.selectbox(
+            "HTF",
+            options=HTF_OPTIONS,
+            index=HTF_OPTIONS.index(sf["htf_tf"]) if sf["htf_tf"] in HTF_OPTIONS else 2,
+            help="Higher Timeframe shown in the hover Q-Trend Value Table card.",
+            label_visibility="collapsed",
+            key="qtw_htf",
+        )
 
         c_a, c_b = st.columns(2)
         show_ltp = c_a.checkbox("Show LTP", value=bool(sf["show_ltp"]), key="qtw_ltp")
@@ -877,6 +892,7 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
             "use_ltp_flt": use_ltp_flt,
             "ltp_flt_val": float(ltp_flt_val),
             "show_vt": show_vt,
+            "preload_htf": preload_htf,
             "show_stock_tb": show_stock_tb,
             "show_idx_tb": show_idx_tb,
             "show_ltp": show_ltp,
@@ -990,7 +1006,12 @@ def _build_display_frame(df_raw: pd.DataFrame, sf: Dict[str, Any], include_fo_co
 
 
 def _render_styled_table(
-    title: str, df_raw: pd.DataFrame, sf: Dict[str, Any], key_prefix: str, include_fo_cols: bool = False
+    title: str,
+    df_raw: pd.DataFrame,
+    sf: Dict[str, Any],
+    key_prefix: str,
+    include_fo_cols: bool = False,
+    popup_ctx: Optional[Dict[str, Any]] = None,
 ) -> None:
     disp, meta_df, col_map = _build_display_frame(df_raw, sf, include_fo_cols=include_fo_cols)
     ts = get_ist_now().strftime("%Y-%m-%d_%H-%M-%S")
@@ -1051,11 +1072,8 @@ def _render_styled_table(
         if "% CHG" in cols:
             pct_vals = meta_df["% CHG"].to_numpy(dtype=float)
             pct_bg = np.where(
-                is_rec, f"background-color: {t['yellow_bg']};",
-                np.where(
-                    pct_vals > 0, f"background-color: {t['green_bg']};",
-                    np.where(pct_vals < 0, f"background-color: {t['red_bg']};", ""),
-                ),
+                pct_vals > 0, f"background-color: {t['green_bg']};",
+                np.where(pct_vals < 0, f"background-color: {t['red_bg']};", ""),
             )
             styles["% CHG"] = pct_bg
 
@@ -1104,24 +1122,504 @@ def _render_styled_table(
                 )
         return styles
 
-    fmt: Dict[str, Any] = {
-        "LTP": "{:.2f}",
-        "% CHG": "{:+.2f}%",
-        "RSI": lambda v: "—" if (v is None or pd.isna(v)) else f"{float(v):.2f}",
-    }
-    if "StrikePrice" in disp.columns:
-        fmt["StrikePrice"] = "{:.2f}"
-    if "Lot Size" in disp.columns:
-        fmt["Lot Size"] = "{:d}"
+    def _esc(val: Any) -> str:
+        return html_lib.escape("" if val is None else str(val))
 
-    height = min(900, max(180, 38 + len(disp) * 35))
-    st.dataframe(
-        disp.style.set_properties(**{"font-weight": "600", "text-align": "center"})
-        .apply(_style_fn, axis=None)
-        .format(fmt, na_rep="—"),
-        width="stretch",
-        height=height,
-    )
+    def _can_resample_htf(scan_tf: str, htf: str) -> bool:
+        """True when HTF (15/30/60) can be cleanly resampled from already-loaded scan_tf candles in RAM."""
+        if scan_tf == "D" or htf == "D":
+            return False
+        s_m, h_m = int(scan_tf), int(htf)
+        return h_m >= s_m and (h_m % s_m == 0)
+
+    htf_lbl = str(sf.get("htf_tf", "60"))
+    scan_lbl = str(sf.get("scan_tf", "5"))
+    can_resample = _can_resample_htf(scan_lbl, htf_lbl)
+    htf_cache = st.session_state.setdefault("_vt_htf_cache", {})
+    m_cache = st.session_state.setdefault("_vt_htf_metrics_cache", {})
+    meta_records = meta_df.to_dict("records")
+
+    # Resolve benchmark HTF DataFrame ONCE per table (not per row!)
+    df_b_htf_global: Optional[pd.DataFrame] = None
+    b_sig_global = (0, 0.0)
+    if popup_ctx is not None:
+        api_p = popup_ctx["api_provider"]
+        k_field = _key_field(api_p)
+        bench_inst = popup_ctx.get("bench_inst")
+        df_b_scan = popup_ctx.get("df_bench_scan")
+        if can_resample and df_b_scan is not None and not df_b_scan.empty:
+            if htf_lbl == scan_lbl:
+                df_b_htf_global = df_b_scan
+            else:
+                b_ts = int(df_b_scan["timestamp"].iloc[-1].timestamp())
+                b_cl = round(float(df_b_scan["close"].iloc[-1]), 2)
+                br_key = ("__bench_res__", api_p, scan_lbl, htf_lbl, len(df_b_scan), b_ts, b_cl)
+                if br_key not in htf_cache:
+                    htf_cache[br_key] = fast_resample_ohlcv(df_b_scan, htf_lbl)
+                df_b_htf_global = htf_cache[br_key]
+        elif bench_inst:
+            b_k = str(bench_inst.get(k_field, "") or "")
+            if b_k:
+                bk_key = (b_k, api_p, htf_lbl)
+                if bk_key in htf_cache:
+                    df_b_htf_global = htf_cache[bk_key]
+                else:
+                    disk_b = load_disk_candle_if_exists(api_p, htf_lbl, b_k)
+                    if disk_b is not None:
+                        htf_cache[bk_key] = disk_b
+                        df_b_htf_global = disk_b
+                    elif sf.get("preload_htf", False) and popup_ctx.get("access_token"):
+                        df_b_htf_global = _fetch_single_htf_cached(bench_inst, api_p, popup_ctx["access_token"], htf_lbl)
+        if df_b_htf_global is not None and not df_b_htf_global.empty:
+            b_sig_global = (
+                int(df_b_htf_global["timestamp"].iloc[-1].timestamp()),
+                round(float(df_b_htf_global["close"].iloc[-1]), 2),
+            )
+            bench_ts_ns_global = _ts_to_epoch_ns(df_b_htf_global["timestamp"])
+            bench_close_global = df_b_htf_global["close"].to_numpy(dtype=float)
+        else:
+            bench_ts_ns_global = None
+            bench_close_global = None
+    else:
+        bench_ts_ns_global = None
+        bench_close_global = None
+
+    # Only hit network for HTF when it CANNOT be resampled from already-loaded scan_tf candles (e.g. D or htf < scan_tf)
+    if (
+        popup_ctx is not None
+        and not can_resample
+        and sf.get("preload_htf", False)
+        and popup_ctx.get("access_token")
+        and meta_records
+    ):
+        api_p = popup_ctx["api_provider"]
+        tok = popup_ctx["access_token"]
+        k_field = _key_field(api_p)
+        missing_htf_insts: List[Dict[str, str]] = []
+        seen_k = set()
+        for m_rec in meta_records:
+            ik = str(m_rec.get(k_field, "") or "")
+            if not ik or ik in seen_k:
+                continue
+            seen_k.add(ik)
+            c_key = (ik, api_p, htf_lbl)
+            if c_key in htf_cache:
+                continue
+            disk_df = load_disk_candle_if_exists(api_p, htf_lbl, ik)
+            if disk_df is not None and not disk_df.empty:
+                htf_cache[c_key] = disk_df
+                continue
+            missing_htf_insts.append({
+                "symbol": ik,
+                "upstox_key": str(m_rec.get("upstox_key", "")),
+                "definedge_key": str(m_rec.get("definedge_key", "")),
+                "aliceblue_key": str(m_rec.get("aliceblue_key", "")),
+            })
+        if missing_htf_insts:
+            prog_h = st.progress(0.0, text=f"Preloading HTF ({htf_lbl}) candles 0/{len(missing_htf_insts)}...")
+            chunk_sz = 20
+            for start_i in range(0, len(missing_htf_insts), chunk_sz):
+                batch = missing_htf_insts[start_i : start_i + chunk_sz]
+                fetched_h = fetch_candles_batch(batch, tok, provider=api_p, scan_tf=htf_lbl)
+                for inst in batch:
+                    fk = inst["symbol"]
+                    htf_cache[(fk, api_p, htf_lbl)] = fetched_h.get(fk)
+                done_h = min(start_i + chunk_sz, len(missing_htf_insts))
+                prog_h.progress(done_h / len(missing_htf_insts), text=f"Preloading HTF ({htf_lbl}) candles {done_h}/{len(missing_htf_insts)}...")
+            prog_h.empty()
+
+    def _get_htf_info_fast(m_rec: Dict[str, Any]) -> Dict[str, Any]:
+        if popup_ctx is None:
+            return {"ok": False}
+        api_p = popup_ctx["api_provider"]
+        k_field = _key_field(api_p)
+        inst_key = str(m_rec.get(k_field, "") or "")
+        if not inst_key:
+            return {"ok": False}
+
+        # Fast path 1: instant in-RAM resample from already-loaded scan_tf candles (0 network calls!)
+        if can_resample:
+            c_map = popup_ctx.get("candle_map") or {}
+            ck = str(m_rec.get("candle_key", m_rec.get("Symbol", "")))
+            df_src = c_map.get(ck)
+            if df_src is None or df_src.empty:
+                return {"ok": False}
+            s_len = len(df_src)
+            s_ts = int(df_src["timestamp"].iloc[-1].timestamp())
+            s_cl = round(float(df_src["close"].iloc[-1]), 2)
+            m_sig = ("res_m", inst_key, api_p, scan_lbl, htf_lbl, s_len, s_ts, s_cl, b_sig_global)
+            cached_m = m_cache.get(m_sig)
+            if cached_m is not None:
+                return cached_m
+            df_htf = df_src if htf_lbl == scan_lbl else fast_resample_ohlcv(df_src, htf_lbl)
+            res_m = compute_vt_metrics_fast(df_htf, bench_ts_ns_global, bench_close_global)
+            m_cache[m_sig] = res_m
+            return res_m
+
+        # Fast path 2: memory / disk cache (negative lookups cached as None so disk isn't re-hit)
+        c_key = (inst_key, api_p, htf_lbl)
+        if c_key in htf_cache:
+            df_htf = htf_cache[c_key]
+        else:
+            df_htf = load_disk_candle_if_exists(api_p, htf_lbl, inst_key)
+            htf_cache[c_key] = df_htf
+        if df_htf is None or df_htf.empty:
+            return {"ok": False}
+        m_sig = (
+            "htf_m", inst_key, api_p, htf_lbl, len(df_htf),
+            int(df_htf["timestamp"].iloc[-1].timestamp()),
+            round(float(df_htf["close"].iloc[-1]), 2),
+            b_sig_global,
+        )
+        cached_m = m_cache.get(m_sig)
+        if cached_m is not None:
+            return cached_m
+        res_m = compute_vt_metrics_fast(df_htf, bench_ts_ns_global, bench_close_global)
+        m_cache[m_sig] = res_m
+        return res_m
+
+    if len(m_cache) > 3000:
+        m_cache.clear()
+
+    styles_df = _style_fn(disp)
+    t = THEME
+    cols = list(disp.columns)
+    disp_records = disp.to_dict("records")
+    style_records = styles_df.to_dict("records")
+    sr_indices = list(disp.index)
+    num_cols = {"LTP", "% CHG", "RSI", "StrikePrice", "Lot Size"}
+
+    def _fmt_cell(col: str, val: Any) -> str:
+        if val is None or (isinstance(val, float) and np.isnan(val)):
+            return "—"
+        if col == "LTP" or col == "RSI" or col == "StrikePrice":
+            return f"{float(val):.2f}"
+        if col == "% CHG":
+            return f"{float(val):+.2f}%"
+        if col == "Lot Size":
+            return f"{int(val)}"
+        return str(val)
+
+    def _sort_val(col: str, val: Any) -> Any:
+        if val is None or (isinstance(val, float) and np.isnan(val)):
+            return ""
+        if col in num_cols:
+            return float(val)
+        return str(val)
+
+    thead_cells = ['<th data-col="0" data-type="num">Sr.</th>']
+    for ci, col in enumerate(cols, start=1):
+        dtype = "num" if col in num_cols else "str"
+        align_cls = " col-sym" if col == "Symbol" else ""
+        thead_cells.append(f'<th data-col="{ci}" data-type="{dtype}" class="{align_cls}">{_esc(col)}</th>')
+
+    green_bg, red_bg, gray_bg = t["green_bg"], t["red_bg"], t["gray_bg"]
+    kpi_g, kpi_r = t["kpi_green"], t["kpi_red"]
+    hover_payload: Dict[str, Dict[str, Any]] = {}
+    body_rows: List[str] = []
+
+    for r_i, (sr_idx, row_vals, m_row, st_row) in enumerate(zip(sr_indices, disp_records, meta_records, style_records)):
+        row_id = str(r_i)
+
+        has_c = bool(m_row.get("has_candles", False))
+        opt_t = m_row.get("OptionType") or ""
+        strike_v = m_row.get("StrikePrice")
+        disp_name = (
+            f"{m_row.get('Symbol', '')} {float(strike_v):g} {opt_t}"
+            if (opt_t and strike_v is not None and not (isinstance(strike_v, float) and np.isnan(strike_v)))
+            else str(m_row.get("Symbol", ""))
+        )
+        ltp_v = m_row.get("LTP", np.nan)
+        pct_v = m_row.get("% CHG", np.nan)
+        ltp_ok = ltp_v is not None and not (isinstance(ltp_v, float) and np.isnan(ltp_v))
+        pct_ok = pct_v is not None and not (isinstance(pct_v, float) and np.isnan(pct_v))
+        ltp_str = f"₹{float(ltp_v):.2f}" if ltp_ok else "—"
+        pct_str = f"{float(pct_v):+.2f}%" if pct_ok else "—"
+        pct_col = kpi_g if (pct_ok and float(pct_v) >= 0) else kpi_r
+
+        ch_ok = has_c
+        ch_st_t = str(m_row.get("vt_st_text", "Bull" if int(m_row.get("st_slow_dir", 0)) == -1 else "Bear")) if ch_ok else "—"
+        ch_st_s = int(m_row.get("vt_st_state", m_row.get("st_state", 0))) if ch_ok else 0
+        ch_rsi_t = str(m_row.get("vt_rsi_text", "—")) if ch_ok else "—"
+        ch_rsi_b = bool(m_row.get("vt_rsi_bull", False)) if ch_ok else False
+        ch_obv_t = str(m_row.get("vt_obv_text", "—")) if ch_ok else "—"
+        ch_obv_b = bool(m_row.get("vt_obv_bull", True)) if ch_ok else False
+        ch_rs_t = str(m_row.get("vt_rs_text", "—")) if ch_ok else "—"
+        ch_rs_b = bool(m_row.get("rs_bull", False)) if ch_ok else False
+
+        ht_info = _get_htf_info_fast(m_row)
+        ht_ok = bool(ht_info.get("ok", False))
+        hover_payload[row_id] = {
+            "name": disp_name,
+            "ltp": ltp_str,
+            "pct": pct_str,
+            "pctColor": pct_col,
+            "chartOk": ch_ok,
+            "htfOk": ht_ok,
+            "ch": {
+                "st": ch_st_t, "stBg": (green_bg if ch_st_s == 1 else (red_bg if ch_st_s == -1 else gray_bg)) if ch_ok else gray_bg,
+                "rsi": ch_rsi_t, "rsiBg": (green_bg if ch_rsi_b else red_bg) if ch_ok else gray_bg,
+                "obv": ch_obv_t, "obvBg": (green_bg if ch_obv_b else red_bg) if ch_ok else gray_bg,
+                "rs": ch_rs_t, "rsBg": (green_bg if ch_rs_b else red_bg) if ch_ok else gray_bg,
+            },
+            "ht": {
+                "st": str(ht_info.get("st_text", "—")) if ht_ok else "—",
+                "stBg": (green_bg if ht_info.get("st_state") == 1 else (red_bg if ht_info.get("st_state") == -1 else gray_bg)) if ht_ok else gray_bg,
+                "rsi": str(ht_info.get("rsi_text", "—")) if ht_ok else "—",
+                "rsiBg": (green_bg if ht_info.get("rsi_bull") else red_bg) if ht_ok else gray_bg,
+                "obv": str(ht_info.get("obv_text", "—")) if ht_ok else "—",
+                "obvBg": (green_bg if ht_info.get("obv_bull") else red_bg) if ht_ok else gray_bg,
+                "rs": str(ht_info.get("rs_text", "—")) if ht_ok else "—",
+                "rsBg": (green_bg if ht_info.get("rs_bull") else red_bg) if ht_ok else gray_bg,
+            },
+        }
+
+        tds = [f'<td class="td-sr" data-val="{sr_idx}">{sr_idx}</td>']
+        for col in cols:
+            raw_v = row_vals[col]
+            txt = _esc(_fmt_cell(col, raw_v))
+            st_css = st_row[col]
+            sv = _esc(_sort_val(col, raw_v))
+            style_attr = f' style="{st_css}"' if st_css else ""
+            if col == "Symbol":
+                tds.append(
+                    f'<td class="td-sym" data-val="{sv}" data-rid="{row_id}"{style_attr}>'
+                    f'<span class="sym-hover">{txt}</span></td>'
+                )
+            elif col in num_cols:
+                tds.append(f'<td class="td-num" data-val="{sv}"{style_attr}>{txt}</td>')
+            else:
+                tds.append(f'<td data-val="{sv}"{style_attr}>{txt}</td>')
+        body_rows.append("<tr>" + "".join(tds) + "</tr>")
+
+    is_dark = (THEME_MODE == "dark")
+    hdr_bg = "#1e293b" if is_dark else "#f8fafc"
+    row_hover = "rgba(148,163,184,0.12)" if is_dark else "rgba(15,23,42,0.04)"
+    popup_bg = "#0f172a" if is_dark else "#ffffff"
+    popup_shadow = "0 14px 36px rgba(0,0,0,0.55)" if is_dark else "0 12px 32px rgba(15,23,42,0.18)"
+    tbl_max_h = min(760, max(240, 44 + len(disp) * 33))
+    iframe_h = min(800, max(285, 52 + len(disp) * 33))
+    payload_json = json.dumps(hover_payload).replace("</", "<\\/")
+
+    html_doc = f"""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  * {{ box-sizing: border-box; }}
+  html, body {{
+    margin: 0; padding: 0;
+    background: transparent;
+    color: {t['text']};
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    font-size: 13px;
+  }}
+  .wrap {{
+    width: 100%;
+    max-height: {tbl_max_h}px;
+    overflow: auto;
+    border: 1px solid {t['border']};
+    border-radius: 10px;
+    background: {t['surface']};
+  }}
+  table.qt {{
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: auto;
+  }}
+  table.qt thead th {{
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    background: {hdr_bg};
+    color: {t['text']};
+    font-weight: 700;
+    font-size: 12px;
+    padding: 8px 10px;
+    border-bottom: 1px solid {t['border']};
+    border-right: 1px solid {t['border']};
+    text-align: center;
+    white-space: nowrap;
+    cursor: pointer;
+    user-select: none;
+  }}
+  table.qt thead th.col-sym {{ text-align: left; }}
+  table.qt thead th:last-child, table.qt tbody td:last-child {{ border-right: none; }}
+  table.qt tbody td {{
+    padding: 5px 8px;
+    border-bottom: 1px solid {t['border']};
+    border-right: 1px solid {t['border']};
+    text-align: center;
+    font-weight: 600;
+    font-size: 12.5px;
+    white-space: nowrap;
+    height: 31px;
+  }}
+  table.qt tbody tr:last-child td {{ border-bottom: none; }}
+  table.qt tbody tr:hover td {{ box-shadow: inset 0 0 0 9999px {row_hover}; }}
+  table.qt tbody td.td-sr {{ opacity: 0.6; font-size: 11.5px; width: 36px; font-variant-numeric: tabular-nums; }}
+  table.qt tbody td.td-num {{ text-align: right; font-variant-numeric: tabular-nums; }}
+  table.qt tbody td.td-sym {{ text-align: left; cursor: pointer; }}
+  .sym-hover {{
+    border-bottom: 1px dotted rgba(100,116,139,0.55);
+    padding-bottom: 1px;
+  }}
+  th.sort-asc::after {{ content: " ▲"; font-size: 10px; opacity: 0.7; }}
+  th.sort-desc::after {{ content: " ▼"; font-size: 10px; opacity: 0.7; }}
+
+  #vt-popup {{
+    position: fixed;
+    display: none;
+    z-index: 9999;
+    width: 330px;
+    max-width: calc(100vw - 16px);
+    background: {popup_bg};
+    color: {t['text']};
+    border: 1px solid {t['border']};
+    border-radius: 10px;
+    box-shadow: {popup_shadow};
+    padding: 10px 12px;
+    pointer-events: none;
+  }}
+  .vt-head {{
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    margin-bottom: 8px;
+  }}
+  .vt-title {{ font-size: 13.5px; font-weight: 800; }}
+  .vt-sub {{ font-size: 12px; font-weight: 700; white-space: nowrap; }}
+  table.vt-mini {{
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 11.5px;
+  }}
+  table.vt-mini th, table.vt-mini td {{
+    border: 1px solid {t['border']};
+    padding: 5px 7px;
+    text-align: center;
+    font-weight: 700;
+  }}
+  table.vt-mini th {{ background: {hdr_bg}; }}
+  table.vt-mini td.vt-m {{ text-align: left; background: {t['surface']}; }}
+  .vt-note {{
+    margin-top: 6px;
+    font-size: 10.5px;
+    opacity: 0.65;
+    text-align: center;
+  }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <table class="qt" id="qtbl">
+    <thead><tr>{"".join(thead_cells)}</tr></thead>
+    <tbody>{"".join(body_rows)}</tbody>
+  </table>
+</div>
+<div id="vt-popup"></div>
+<script>
+(function() {{
+  const DATA = {payload_json};
+  const SCAN_TF = {json.dumps(scan_lbl)};
+  const HTF_TF = {json.dumps(htf_lbl)};
+  const popup = document.getElementById("vt-popup");
+  const tbl = document.getElementById("qtbl");
+  const tbody = tbl.querySelector("tbody");
+
+  function esc(s) {{
+    return String(s).replace(/[&<>"']/g, function(c) {{
+      return {{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}}[c];
+    }});
+  }}
+
+  function renderPopup(rid, x, y) {{
+    const d = DATA[rid];
+    if (!d) return;
+    const htfNote = d.htfOk ? "" : '<div class="vt-note">Tick "Preload HTF" in sidebar to show HTF values here</div>';
+    popup.innerHTML =
+      '<div class="vt-head">' +
+        '<div class="vt-title">' + esc(d.name) + '</div>' +
+        '<div class="vt-sub">' + esc(d.ltp) + ' · <span style="color:' + d.pctColor + ';">' + esc(d.pct) + '</span></div>' +
+      '</div>' +
+      '<table class="vt-mini">' +
+        '<thead><tr><th>Metric</th><th>Chart (' + esc(SCAN_TF) + ')</th><th>HTF (' + esc(HTF_TF) + ')</th></tr></thead>' +
+        '<tbody>' +
+          '<tr><td class="vt-m">ST</td><td style="background:' + d.ch.stBg + ';">' + esc(d.ch.st) + '</td><td style="background:' + d.ht.stBg + ';">' + esc(d.ht.st) + '</td></tr>' +
+          '<tr><td class="vt-m">RSI</td><td style="background:' + d.ch.rsiBg + ';">' + esc(d.ch.rsi) + '</td><td style="background:' + d.ht.rsiBg + ';">' + esc(d.ht.rsi) + '</td></tr>' +
+          '<tr><td class="vt-m">OBV vs SMA</td><td style="background:' + d.ch.obvBg + ';">' + esc(d.ch.obv) + '</td><td style="background:' + d.ht.obvBg + ';">' + esc(d.ht.obv) + '</td></tr>' +
+          '<tr><td class="vt-m">RS / NIFTY</td><td style="background:' + d.ch.rsBg + ';">' + esc(d.ch.rs) + '</td><td style="background:' + d.ht.rsBg + ';">' + esc(d.ht.rs) + '</td></tr>' +
+        '</tbody>' +
+      '</table>' + htfNote;
+    popup.style.display = "block";
+    movePopup(x, y);
+  }}
+
+  function movePopup(x, y) {{
+    const pw = popup.offsetWidth || 330;
+    const ph = popup.offsetHeight || 190;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    let left = x + 16;
+    let top = y + 14;
+    if (left + pw > vw - 8) left = Math.max(8, x - pw - 14);
+    if (top + ph > vh - 8) top = Math.max(8, y - ph - 12);
+    if (top < 6) top = 6;
+    popup.style.left = left + "px";
+    popup.style.top = top + "px";
+  }}
+
+  tbody.addEventListener("mouseover", function(e) {{
+    const td = e.target.closest("td.td-sym");
+    if (!td) return;
+    renderPopup(td.getAttribute("data-rid"), e.clientX, e.clientY);
+  }});
+  tbody.addEventListener("mousemove", function(e) {{
+    const td = e.target.closest("td.td-sym");
+    if (!td) {{ popup.style.display = "none"; return; }}
+    if (popup.style.display === "block") movePopup(e.clientX, e.clientY);
+  }});
+  tbody.addEventListener("mouseout", function(e) {{
+    const td = e.target.closest("td.td-sym");
+    if (!td) return;
+    if (!td.contains(e.relatedTarget)) popup.style.display = "none";
+  }});
+
+  // Client-side column sorting (instant, no server rerun)
+  let sortCol = -1, sortAsc = false;
+  tbl.querySelectorAll("thead th").forEach(function(th) {{
+    th.addEventListener("click", function() {{
+      const col = parseInt(th.getAttribute("data-col"), 10);
+      const isNum = th.getAttribute("data-type") === "num";
+      if (sortCol === col) sortAsc = !sortAsc;
+      else {{ sortCol = col; sortAsc = !isNum; }}
+      tbl.querySelectorAll("thead th").forEach(function(h) {{ h.classList.remove("sort-asc", "sort-desc"); }});
+      th.classList.add(sortAsc ? "sort-asc" : "sort-desc");
+      const rows = Array.from(tbody.querySelectorAll("tr"));
+      rows.sort(function(a, b) {{
+        const av = a.children[col].getAttribute("data-val") || "";
+        const bv = b.children[col].getAttribute("data-val") || "";
+        if (isNum) {{
+          const an = av === "" ? -Infinity : parseFloat(av);
+          const bn = bv === "" ? -Infinity : parseFloat(bv);
+          return sortAsc ? (an - bn) : (bn - an);
+        }}
+        return sortAsc ? av.localeCompare(bv) : bv.localeCompare(av);
+      }});
+      rows.forEach(function(r, idx) {{
+        r.children[0].textContent = String(idx + 1);
+        r.children[0].setAttribute("data-val", String(idx + 1));
+        tbody.appendChild(r);
+      }});
+    }});
+  }});
+}})();
+</script>
+</body>
+</html>"""
+
+    st.iframe(html_doc, width="stretch", height=iframe_h)
 
 
 def _render_kpis(df_raw: pd.DataFrame, sf: Dict[str, Any], scope_label: Optional[str] = None) -> None:
@@ -1189,54 +1687,89 @@ def _render_kpis(df_raw: pd.DataFrame, sf: Dict[str, Any], scope_label: Optional
 """, unsafe_allow_html=True)
 
 
-def _render_value_table(
-    stock_insts: List[Dict[str, str]],
-    sf: Dict[str, Any],
+def _fetch_single_htf_cached(
+    inst_keys: Dict[str, str],
     api_provider: str,
     access_token: str,
-    bench_inst: Optional[Dict[str, str]],
-    df_bench_scan: Optional[pd.DataFrame],
+    htf: str,
+) -> Optional[pd.DataFrame]:
+    k_field = _key_field(api_provider)
+    inst_key = inst_keys.get(k_field, "")
+    if not inst_key or not access_token:
+        return None
+    cache_key = (inst_key, api_provider, htf)
+    htf_cache = st.session_state.setdefault("_vt_htf_cache", {})
+    if cache_key not in htf_cache:
+        if api_provider == "Upstox":
+            htf_cache[cache_key] = fetch_candles_upstox(inst_key, access_token, scan_tf=htf)
+        elif api_provider == "AliceBlue":
+            htf_cache[cache_key] = fetch_candles_aliceblue(inst_key, access_token, scan_tf=htf)
+        else:
+            htf_cache[cache_key] = fetch_candles_definedge(inst_key, access_token, scan_tf=htf)
+    return htf_cache.get(cache_key)
+
+
+@st.dialog("Q-Trend Value Table", width="medium")
+def _show_value_table_dialog(
+    row_data: Dict[str, Any],
+    sf: Dict[str, Any],
+    popup_ctx: Dict[str, Any],
 ) -> None:
-    """Part 1 Q-Trend Value Table comparing Chart TF vs HTF (ST, RSI, OBV, RS / NIFTY)."""
-    if not stock_insts:
-        return
-    syms = [i["symbol"] for i in stock_insts]
-    sel_sym = st.selectbox("Value Table Symbol", options=syms, key="qt_vt_sym")
-    sel_inst = next((i for i in stock_insts if i["symbol"] == sel_sym), None)
-    if not sel_inst:
-        return
+    """Popup Q-Trend Value Table comparing Chart TF vs HTF for the clicked row."""
+    sym = str(row_data.get("Symbol", ""))
+    opt_type = str(row_data.get("OptionType", "") or "")
+    strike = row_data.get("StrikePrice")
+    if opt_type and strike is not None and not pd.isna(strike):
+        strike_str = f"{float(strike):g}"
+        title_label = f"{sym} {strike_str} {opt_type}"
+    else:
+        title_label = sym
 
-    loaded_c = st.session_state.get("_candles_stocks", {})
-    df_chart = loaded_c.get(sel_sym)
+    ltp_v = row_data.get("LTP", np.nan)
+    pct_v = row_data.get("% CHG", np.nan)
+    ltp_txt = f"₹{float(ltp_v):.2f}" if (ltp_v is not None and not pd.isna(ltp_v)) else "—"
+    pct_txt = f"{float(pct_v):+.2f}%" if (pct_v is not None and not pd.isna(pct_v)) else "—"
+    pct_color = THEME["kpi_green"] if (pct_v is not None and not pd.isna(pct_v) and float(pct_v) >= 0) else THEME["kpi_red"]
+
+    hdr_l, hdr_r = st.columns([2.2, 1.0], vertical_alignment="center")
+    hdr_l.markdown(
+        f'<div style="font-size:1.15rem;font-weight:700;">{title_label}</div>'
+        f'<div style="font-size:0.88rem;opacity:0.85;">LTP: <strong>{ltp_txt}</strong> · '
+        f'<span style="color:{pct_color};font-weight:700;">{pct_txt}</span></div>',
+        unsafe_allow_html=True,
+    )
+    default_htf = str(sf.get("htf_tf", "60"))
+    htf = hdr_r.selectbox(
+        "HTF",
+        options=HTF_OPTIONS,
+        index=HTF_OPTIONS.index(default_htf) if default_htf in HTF_OPTIONS else 2,
+        key=f"vt_dlg_htf_{row_data.get('candle_key', sym)}",
+    )
+
+    api_provider = popup_ctx.get("api_provider", "Upstox")
+    access_token = popup_ctx.get("access_token", "")
+    bench_inst = popup_ctx.get("bench_inst")
+    df_bench_scan = popup_ctx.get("df_bench_scan")
+    candle_map = popup_ctx.get("candle_map", {}) or {}
+    c_key = str(row_data.get("candle_key", sym))
+    df_chart = candle_map.get(c_key)
+
     if df_chart is None or df_chart.empty:
-        st.caption("Load candles for this symbol to view the Part 1 Q-Trend Value Table.")
+        st.info("OHLCV candles are not loaded for this symbol yet. Log in or click Retry Missing Candles.")
         return
 
-    htf = sf["htf_tf"]
     df_htf = None
     df_bench_htf = None
     if access_token:
-        htf_key = (sel_sym, api_provider, htf)
-        htf_cache = st.session_state.setdefault("_vt_htf_cache", {})
-        if htf_key not in htf_cache:
-            if api_provider == "Upstox":
-                htf_cache[htf_key] = fetch_candles_upstox(sel_inst["upstox_key"], access_token, scan_tf=htf)
-            elif api_provider == "AliceBlue":
-                htf_cache[htf_key] = fetch_candles_aliceblue(sel_inst["aliceblue_key"], access_token, scan_tf=htf)
-            else:
-                htf_cache[htf_key] = fetch_candles_definedge(sel_inst["definedge_key"], access_token, scan_tf=htf)
-        df_htf = htf_cache.get(htf_key)
-
-        if bench_inst:
-            b_htf_key = ("NIFTY", api_provider, htf)
-            if b_htf_key not in htf_cache:
-                if api_provider == "Upstox":
-                    htf_cache[b_htf_key] = fetch_candles_upstox(bench_inst["upstox_key"], access_token, scan_tf=htf)
-                elif api_provider == "AliceBlue":
-                    htf_cache[b_htf_key] = fetch_candles_aliceblue(bench_inst["aliceblue_key"], access_token, scan_tf=htf)
-                else:
-                    htf_cache[b_htf_key] = fetch_candles_definedge(bench_inst["definedge_key"], access_token, scan_tf=htf)
-            df_bench_htf = htf_cache.get(b_htf_key)
+        inst_keys = {
+            "upstox_key": str(row_data.get("upstox_key", "")),
+            "definedge_key": str(row_data.get("definedge_key", "")),
+            "aliceblue_key": str(row_data.get("aliceblue_key", "")),
+        }
+        with st.spinner(f"Loading HTF ({htf}) candles..."):
+            df_htf = _fetch_single_htf_cached(inst_keys, api_provider, access_token, htf)
+            if bench_inst:
+                df_bench_htf = _fetch_single_htf_cached(bench_inst, api_provider, access_token, htf)
 
     vt = compute_value_table_metrics(df_chart, df_htf, df_bench_scan, df_bench_htf)
     ch, ht = vt["chart"], vt["htf"]
@@ -1259,24 +1792,24 @@ def _render_value_table(
 <table class="qf-vt-table">
     <thead>
         <tr>
-            <th>{sel_sym} Metric</th>
+            <th>Metric</th>
             <th>Chart ({sf['scan_tf']})</th>
             <th>HTF ({htf})</th>
         </tr>
     </thead>
     <tbody>
         <tr>
-            <td>ST (10,3 / 10,1)</td>
+            <td>ST</td>
             <td style="background:{_st_bg(ch)};">{_txt(ch, 'st_text')}</td>
             <td style="background:{_st_bg(ht)};">{_txt(ht, 'st_text')}</td>
         </tr>
         <tr>
-            <td>RSI (21)</td>
+            <td>RSI</td>
             <td style="background:{_b_bg(ch, 'rsi_bull')};">{_txt(ch, 'rsi_text')}</td>
             <td style="background:{_b_bg(ht, 'rsi_bull')};">{_txt(ht, 'rsi_text')}</td>
         </tr>
         <tr>
-            <td>OBV vs SMA(50)</td>
+            <td>OBV vs SMA</td>
             <td style="background:{_b_bg(ch, 'obv_bull')};">{_txt(ch, 'obv_text')}</td>
             <td style="background:{_b_bg(ht, 'obv_bull')};">{_txt(ht, 'obv_text')}</td>
         </tr>
@@ -1288,6 +1821,7 @@ def _render_value_table(
     </tbody>
 </table>
 """, unsafe_allow_html=True)
+    st.caption("Click outside or press Esc to close · Select any other row to inspect it.")
 
 
 # =====================================================================
@@ -1482,6 +2016,11 @@ def run_equity_index_scan(
                 )
             else:
                 row = {"Symbol": sym, "HasData": False}
+        row = dict(row)
+        row["candle_key"] = sym
+        row["upstox_key"] = inst.get("upstox_key", "")
+        row["definedge_key"] = inst.get("definedge_key", "")
+        row["aliceblue_key"] = inst.get("aliceblue_key", "")
         rows.append(row)
 
     if len(analysis_cache) > 1500:
@@ -1643,6 +2182,10 @@ def run_fo_qtrend_scan(
         res["OptionType"] = rec["OptionType"]
         res["StrikePrice"] = float(rec["StrikePrice"])
         res["Lot Size"] = int(rec.get("Lot Size", 0) or 0)
+        res["candle_key"] = k
+        res["upstox_key"] = rec.get("upstox_key", "")
+        res["definedge_key"] = rec.get("definedge_key", "")
+        res["aliceblue_key"] = rec.get("aliceblue_key", rec.get("definedge_key", ""))
         for col in ("Tradingview Scrip", "Trade Point Scrip", "Broker Scrip"):
             if col in rec:
                 res[col] = rec[col]
@@ -2260,10 +2803,6 @@ with tab_eq:
                         st.session_state["_candles_stocks"] = merged_c
                         st.rerun()
 
-                if cur_sf["show_vt"] and use_candles and access_token:
-                    with st.expander("📊 Q-Trend Value Table (Chart vs HTF)", expanded=True):
-                        _render_value_table(stock_insts, cur_sf, api_provider, access_token, bench_inst, df_bench_live)
-
                 _render_kpis(df_stocks, cur_sf, scope_label=scope_label)
 
             df_idx = pd.DataFrame()
@@ -2278,27 +2817,46 @@ with tab_eq:
                 if not cur_sf["show_stock_tb"] and not df_idx.empty:
                     _render_kpis(df_idx, idx_sf, scope_label="Sector Indices")
 
+            popup_ctx_stocks = {
+                "api_provider": api_provider,
+                "access_token": access_token,
+                "bench_inst": bench_inst,
+                "df_bench_scan": df_bench_live,
+                "candle_map": st.session_state.get("_candles_stocks", {}),
+            }
+            popup_ctx_idx = {
+                "api_provider": api_provider,
+                "access_token": access_token,
+                "bench_inst": bench_inst,
+                "df_bench_scan": df_bench_live,
+                "candle_map": st.session_state.get("_candles_indices", {}),
+            }
+
             if cur_sf["show_stock_tb"] and cur_sf["show_idx_tb"]:
                 c_stk, c_idx = st.columns(2)
                 with c_stk:
                     _render_styled_table(
                         f"STOCKS: {scope_label}  |  TF: {cur_sf['scan_tf']}",
                         df_stocks, cur_sf, key_prefix="qt_stocks", include_fo_cols=False,
+                        popup_ctx=popup_ctx_stocks,
                     )
                 with c_idx:
                     _render_styled_table(
                         f"INDICES  |  TF: {cur_sf['scan_tf']}",
                         df_idx, idx_sf, key_prefix="qt_indices", include_fo_cols=False,
+                        popup_ctx=popup_ctx_idx,
                     )
             elif cur_sf["show_stock_tb"]:
                 _render_styled_table(
                     f"STOCKS: {scope_label}  |  TF: {cur_sf['scan_tf']}",
                     df_stocks, cur_sf, key_prefix="qt_stocks", include_fo_cols=False,
+                    popup_ctx=popup_ctx_stocks,
                 )
             elif cur_sf["show_idx_tb"]:
                 _render_styled_table(
                     f"INDICES  |  TF: {cur_sf['scan_tf']}",
                     df_idx, idx_sf, key_prefix="qt_indices", include_fo_cols=False,
+                    popup_ctx=popup_ctx_idx,
                 )
 
         render_eq_tab()
@@ -2442,6 +3000,13 @@ with tab_fo:
                     st.session_state["_fo_candles"] = merged_c
                     st.rerun()
 
+                popup_ctx_fo = {
+                    "api_provider": api_provider,
+                    "access_token": access_token,
+                    "bench_inst": bench_inst,
+                    "df_bench_scan": df_bench_live,
+                    "candle_map": st.session_state.get("_fo_candles", {}),
+                }
                 layout_view = fo_sf.get("layout", "↔️ Split")
                 if layout_view == "↔️ Split":
                     c1, c2 = st.columns(2)
@@ -2449,21 +3014,25 @@ with tab_fo:
                         _render_styled_table(
                             "📈 Calls (CE)", df_res[df_res["OptionType"] == "CE"],
                             fo_sf, key_prefix="qt_fo_ce", include_fo_cols=True,
+                            popup_ctx=popup_ctx_fo,
                         )
                     with c2:
                         _render_styled_table(
                             "📉 Puts (PE)", df_res[df_res["OptionType"] == "PE"],
                             fo_sf, key_prefix="qt_fo_pe", include_fo_cols=True,
+                            popup_ctx=popup_ctx_fo,
                         )
                 elif layout_view == "📈 CE Max":
                     _render_styled_table(
                         "📈 Calls (CE)", df_res[df_res["OptionType"] == "CE"],
                         fo_sf, key_prefix="qt_fo_ce", include_fo_cols=True,
+                        popup_ctx=popup_ctx_fo,
                     )
                 elif layout_view == "📉 PE Max":
                     _render_styled_table(
                         "📉 Puts (PE)", df_res[df_res["OptionType"] == "PE"],
                         fo_sf, key_prefix="qt_fo_pe", include_fo_cols=True,
+                        popup_ctx=popup_ctx_fo,
                     )
 
             render_fo_tab()
