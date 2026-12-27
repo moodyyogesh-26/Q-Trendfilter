@@ -1031,9 +1031,20 @@ def _render_styled_table(
         cols = list(data.columns)
         styles = pd.DataFrame("", index=data.index, columns=cols)
         recent_key = "dx_recent" if sf["hl_st_cr"] else "tzero_recent"
+        recent_ms_key = "dx_time_ms" if sf["hl_st_cr"] else "tzero_time_ms"
         fill_all = bool(sf["time_rows_filled"])
 
-        is_rec = meta_df[recent_key].to_numpy(dtype=bool)
+        now_ist = get_ist_now()
+        hm_now = (now_ist.hour, now_ist.minute)
+        is_live_hm = now_ist.weekday() < 5 and (9, 15) <= hm_now <= (15, 30)
+        if is_live_hm and recent_ms_key in meta_df.columns and sf["scan_tf"] in ("5", "15"):
+            window_min = 15.0 if sf["scan_tf"] == "5" else 30.0
+            now_ms = int(now_ist.timestamp() * 1000)
+            ts_arr = meta_df[recent_ms_key].to_numpy(dtype=np.int64)
+            elapsed = (now_ms - ts_arr) / 60000.0
+            is_rec = (ts_arr > 0) & (elapsed >= 0.0) & (elapsed <= window_min)
+        else:
+            is_rec = meta_df[recent_key].to_numpy(dtype=bool)
         if np.any(is_rec):
             styles["Symbol"] = np.where(is_rec, f"background-color: {t['yellow_bg']};", "")
 
@@ -1394,25 +1405,40 @@ def run_equity_index_scan(
                 filtered_missing = [i for i in missing_insts if ltp_map.get(i[key_field], 0.0) > min_l]
                 if filtered_missing:
                     missing_insts = filtered_missing
-            target_insts = missing_insts[:60]
-            with st.spinner(f"Fetching OHLCV candles for {len(target_insts)} {cache_label}..."):
-                fetched_c = fetch_candles_batch(
-                    target_insts, access_token, provider=api_provider,
-                    scan_tf=sf["scan_tf"], bo_mode=sf["bo_period"], max_back_days=max_bd,
-                    max_workers=16,
-                )
-            if fetched_c:
-                candle_map.update(fetched_c)
-                st.session_state[c_store_key] = candle_map
-        elif fetch_live and cached_insts and len(cached_insts) <= 60 and api_provider in ("Upstox", "AliceBlue") and sf["scan_tf"] != "D":
-            # Fast incremental refresh: only today's forming candles (<1s instead of 20-30s)
+            if len(missing_insts) <= 20:
+                with st.spinner(f"Loading candles for {len(missing_insts)} {cache_label}..."):
+                    fetched_c = fetch_candles_batch(
+                        missing_insts, access_token, provider=api_provider,
+                        scan_tf=sf["scan_tf"], bo_mode=sf["bo_period"], max_back_days=max_bd,
+                    )
+                if fetched_c:
+                    candle_map.update(fetched_c)
+                    st.session_state[c_store_key] = candle_map
+            else:
+                prog = st.progress(0.0, text=f"Loading {cache_label} candles 0/{len(missing_insts)}...")
+                chunk_size = 20
+                for start_i in range(0, len(missing_insts), chunk_size):
+                    batch = missing_insts[start_i : start_i + chunk_size]
+                    fetched_c = fetch_candles_batch(
+                        batch, access_token, provider=api_provider,
+                        scan_tf=sf["scan_tf"], bo_mode=sf["bo_period"], max_back_days=max_bd,
+                    )
+                    if fetched_c:
+                        candle_map.update(fetched_c)
+                        st.session_state[c_store_key] = candle_map
+                    done = min(start_i + chunk_size, len(missing_insts))
+                    prog.progress(done / len(missing_insts), text=f"Loading {cache_label} candles {done}/{len(missing_insts)}...")
+                prog.empty()
+        if fetch_live and cached_insts and api_provider in ("Upstox", "AliceBlue") and sf["scan_tf"] != "D":
+            # Fast incremental refresh: only today's forming candles (skipped automatically when market is closed)
             candle_map = fetch_intraday_update_batch(
                 cached_insts, candle_map, access_token,
-                provider=api_provider, scan_tf=sf["scan_tf"], max_workers=16,
+                provider=api_provider, scan_tf=sf["scan_tf"],
             )
             st.session_state[c_store_key] = candle_map
 
     bench_last_ts = int(df_bench["timestamp"].iloc[-1].timestamp()) if (df_bench is not None and not df_bench.empty) else 0
+    bench_last_c = round(float(df_bench["close"].iloc[-1]), 2) if (df_bench is not None and not df_bench.empty) else 0.0
     analysis_cache: Dict[Any, Dict[str, Any]] = st.session_state.setdefault(f"_acache_{cache_label}", {})
     rows = []
     for inst in instruments:
@@ -1423,8 +1449,9 @@ def run_equity_index_scan(
 
         if df_c is not None and not df_c.empty:
             c_last_ts = int(df_c["timestamp"].iloc[-1].timestamp())
+            c_last_c = round(float(df_c["close"].iloc[-1]), 2)
             a_key = (
-                sym, c_last_ts, len(df_c), round(live_p, 2), bench_last_ts,
+                sym, c_last_ts, len(df_c), c_last_c, round(live_p, 2), bench_last_ts, bench_last_c,
                 sf["scan_tf"], sf["bo_period"], float(sf["bo_candle_size"]),
                 int(sf["cr_back_days"]), int(sf["st_cr_back_days"]),
             )
@@ -1518,27 +1545,42 @@ def run_fo_qtrend_scan(
             rec for rec in recs_all
             if rec.get(key_field) and rec.get(key_field) in fo_candle_map
         ]
-        if missing_recs and (fetch_live or len(missing_recs) <= 60):
-            batch_recs = missing_recs[:60]
-            insts = [
-                {
+        if missing_recs:
+            def _to_inst(rec: Dict[str, Any]) -> Dict[str, str]:
+                return {
                     "symbol": rec[key_field],
                     "upstox_key": rec["upstox_key"],
                     "definedge_key": rec["definedge_key"],
                     "aliceblue_key": rec.get("aliceblue_key", rec["definedge_key"]),
                 }
-                for rec in batch_recs
-            ]
-            with st.spinner(f"Fetching OHLCV candles for {len(insts)} option contracts..."):
-                fetched_c = fetch_candles_batch(
-                    insts, access_token, provider=api_provider,
-                    scan_tf=sf["scan_tf"], bo_mode=sf["bo_period"], max_back_days=max_bd,
-                    max_workers=16,
-                )
-            if fetched_c:
-                fo_candle_map.update(fetched_c)
-                st.session_state["_fo_candles"] = fo_candle_map
-        elif fetch_live and cached_recs and len(cached_recs) <= 60 and api_provider in ("Upstox", "AliceBlue") and sf["scan_tf"] != "D":
+
+            if len(missing_recs) <= 20:
+                insts = [_to_inst(rec) for rec in missing_recs]
+                with st.spinner(f"Loading candles for {len(insts)} option contracts..."):
+                    fetched_c = fetch_candles_batch(
+                        insts, access_token, provider=api_provider,
+                        scan_tf=sf["scan_tf"], bo_mode=sf["bo_period"], max_back_days=max_bd,
+                    )
+                if fetched_c:
+                    fo_candle_map.update(fetched_c)
+                    st.session_state["_fo_candles"] = fo_candle_map
+            else:
+                prog = st.progress(0.0, text=f"Loading option candles 0/{len(missing_recs)}...")
+                chunk_size = 20
+                for start_i in range(0, len(missing_recs), chunk_size):
+                    batch_recs = missing_recs[start_i : start_i + chunk_size]
+                    insts = [_to_inst(rec) for rec in batch_recs]
+                    fetched_c = fetch_candles_batch(
+                        insts, access_token, provider=api_provider,
+                        scan_tf=sf["scan_tf"], bo_mode=sf["bo_period"], max_back_days=max_bd,
+                    )
+                    if fetched_c:
+                        fo_candle_map.update(fetched_c)
+                        st.session_state["_fo_candles"] = fo_candle_map
+                    done = min(start_i + chunk_size, len(missing_recs))
+                    prog.progress(done / len(missing_recs), text=f"Loading option candles {done}/{len(missing_recs)}...")
+                prog.empty()
+        if fetch_live and cached_recs and api_provider in ("Upstox", "AliceBlue") and sf["scan_tf"] != "D":
             insts = [
                 {
                     "symbol": rec[key_field],
@@ -1550,11 +1592,12 @@ def run_fo_qtrend_scan(
             ]
             fo_candle_map = fetch_intraday_update_batch(
                 insts, fo_candle_map, access_token,
-                provider=api_provider, scan_tf=sf["scan_tf"], max_workers=16,
+                provider=api_provider, scan_tf=sf["scan_tf"],
             )
             st.session_state["_fo_candles"] = fo_candle_map
 
     bench_last_ts = int(df_bench["timestamp"].iloc[-1].timestamp()) if (df_bench is not None and not df_bench.empty) else 0
+    bench_last_c = round(float(df_bench["close"].iloc[-1]), 2) if (df_bench is not None and not df_bench.empty) else 0.0
     analysis_cache: Dict[Any, Dict[str, Any]] = st.session_state.setdefault("_acache_fo", {})
     rows = []
     for rec in df_fo.to_dict("records"):
@@ -1567,8 +1610,9 @@ def run_fo_qtrend_scan(
 
         if df_c is not None and not df_c.empty:
             c_last_ts = int(df_c["timestamp"].iloc[-1].timestamp())
+            c_last_c = round(float(df_c["close"].iloc[-1]), 2)
             a_key = (
-                k, c_last_ts, len(df_c), round(live_p, 2), bench_last_ts,
+                k, c_last_ts, len(df_c), c_last_c, round(live_p, 2), bench_last_ts, bench_last_c,
                 sf["scan_tf"], sf["bo_period"], float(sf["bo_candle_size"]),
                 int(sf["cr_back_days"]), int(sf["st_cr_back_days"]),
             )
@@ -2050,7 +2094,8 @@ if eq_df.empty and idx_df.empty and fo_json_df.empty:
 
 run_every = refresh_interval if auto_refresh else None
 force_refresh = st.session_state.pop("force_refresh_qt", False)
-st.session_state["_outer_ran"] = True
+st.session_state["_outer_ran_eq"] = True
+st.session_state["_outer_ran_fo"] = True
 
 pre_sf = st.session_state.get("qt_filters", dict(DEFAULT_FILTERS))
 bench_inst = resolve_benchmark_instrument(idx_df)
@@ -2108,126 +2153,155 @@ if (use_candles and access_token) and (
     )
 
 with tab_eq:
-    @st.fragment(run_every=run_every)
-    def render_eq_tab() -> None:
-        outer_ran = st.session_state.pop("_outer_ran", False)
-        should_fetch = force_refresh or (not outer_ran) or (not st.session_state.get("_eq_loaded_once", False))
-        st.session_state["_eq_loaded_once"] = True
+    if is_options_tab:
+        st.caption("Open the **📈 Spot & Indices** tab to load Spot & Indices.")
+    else:
+        @st.fragment(run_every=run_every)
+        def render_eq_tab() -> None:
+            outer_ran = st.session_state.pop("_outer_ran_eq", False)
+            should_fetch = force_refresh or (not outer_ran) or (not st.session_state.get("_eq_loaded_once", False))
+            st.session_state["_eq_loaded_once"] = True
 
-        cur_sf = st.session_state.get("qt_filters", dict(DEFAULT_FILTERS))
-        if not access_token:
-            st.warning(
-                f"🔐 Not logged in for today ({get_ist_now().strftime('%Y-%m-%d')}) — showing Bhavcopy EOD `LTP` & `% CHG` only. "
-                f"Enter **{api_provider}** credentials in the left sidebar to load live OHLCV candles (`RSI`, `OBV`, `DX-Trend`, `T-Zero`, `BO`)."
-            )
-        cm_ohlc_map = extract_cm_ohlc_from_bhavcopy(FILES["CM_Bhavcopy"], bo_mode=cur_sf["bo_period"])
-
-        if not access_token and not cm_ohlc_map:
-            st.warning(
-                "No live API session and no CM Bhavcopy loaded. Log in via Definedge/Upstox "
-                "OR click Fetch under '1. Equity (CM) Bhavcopy' in the sidebar."
-            )
-            return
-
-        if cur_sf["show_stock_tb"]:
-            if cur_sf.get("use_stock_group", False):
-                _spot_opts = ["All Spot", "Selected Group"]
-                _spot_saved = st.session_state.get("_spot_scope_choice", "Selected Group")
-                spot_scope = st.radio(
-                    "Spot Scope",
-                    options=_spot_opts,
-                    index=_spot_opts.index(_spot_saved) if _spot_saved in _spot_opts else 1,
-                    horizontal=True,
-                    format_func=lambda x: f"Selected Group ({cur_sf['group_sel']})" if x == "Selected Group" else x,
-                    on_change=lambda: st.session_state.__setitem__("_spot_scope_choice", st.session_state.get("spot_scope_radio_grp", "Selected Group")),
-                    key="spot_scope_radio_grp",
-                    label_visibility="collapsed",
+            cur_sf = st.session_state.get("qt_filters", dict(DEFAULT_FILTERS))
+            cur_max_bd = max(int(cur_sf["cr_back_days"]), int(cur_sf["st_cr_back_days"]))
+            df_bench_live = (
+                _ensure_benchmark_candles(
+                    bench_inst, api_provider, access_token,
+                    scan_tf=cur_sf["scan_tf"], bo_period=cur_sf["bo_period"],
+                    max_back_days=cur_max_bd, force_fetch=should_fetch,
                 )
-            else:
-                spot_scope = "All Spot"
-            use_spot_group = spot_scope == "Selected Group"
-            if use_spot_group:
-                stock_syms = _get_group_symbols(cur_sf["group_sel"])
-                scope_label = cur_sf["group_sel"]
-            else:
-                stock_syms = _get_all_fo_stock_symbols(fo_json_df)
-                scope_label = "All Spot"
-
-            stock_insts = resolve_stock_instruments(stock_syms, eq_df)
-            df_stocks = run_equity_index_scan(
-                stock_insts, cur_sf, api_provider, access_token, ws_creds,
-                use_candles=use_candles, cm_ohlc_map=cm_ohlc_map, df_bench=df_bench_scan,
-                fetch_live=should_fetch, cache_label="stocks",
-                auto_fetch_candles=(use_spot_group and cur_sf["group_sel"] != "All Groups") or len(stock_insts) <= 60,
+                if (use_candles and access_token)
+                else df_bench_scan
             )
-
-            loaded_spot_c = st.session_state.get("_candles_stocks", {})
-            spot_ltp_map = st.session_state.get("_ltp_snap_stocks", {})
-            key_field = _key_field(api_provider)
-            missing_spot = [i for i in stock_insts if i["symbol"] not in loaded_spot_c]
-            if cur_sf.get("use_ltp_flt"):
-                min_l = float(cur_sf.get("ltp_flt_val", 0.0))
-                flt_missing = [i for i in missing_spot if spot_ltp_map.get(i[key_field], 0.0) > min_l]
-                if flt_missing:
-                    missing_spot = flt_missing
-            loaded_spot_cnt = sum(1 for i in stock_insts if i["symbol"] in loaded_spot_c)
-
-            if not use_spot_group or cur_sf["group_sel"] == "All Groups":
-                sc1, sc2 = st.columns([3.8, 2.2], vertical_alignment="center")
-                sc1.caption(
-                    f"Scope: **{scope_label}** ({len(stock_insts)} stocks) · TF: **{cur_sf['scan_tf']}** · "
-                    f"Candles loaded: **{loaded_spot_cnt}/{len(stock_insts)}**"
-                    + (f" — click button to populate remaining {len(missing_spot)} rows" if (access_token and missing_spot) else "")
+            if not access_token:
+                st.warning(
+                    f"🔐 Not logged in for today ({get_ist_now().strftime('%Y-%m-%d')}) — showing Bhavcopy EOD `LTP` & `% CHG` only. "
+                    f"Enter **{api_provider}** credentials in the left sidebar to load live OHLCV candles (`RSI`, `OBV`, `DX-Trend`, `T-Zero`, `BO`)."
                 )
-                if access_token and missing_spot and sc2.button(
-                    f"⚡ Load All Candles ({len(missing_spot)})",
-                    key="spot_scan_candles_btn",
-                    use_container_width=True,
-                ):
-                    bd_max = max(int(cur_sf["cr_back_days"]), int(cur_sf["st_cr_back_days"]))
-                    merged_c = dict(loaded_spot_c)
-                    prog = st.progress(0.0, text=f"Loading candles 0/{len(missing_spot)}...")
-                    chunk_size = 32
-                    for start_i in range(0, len(missing_spot), chunk_size):
-                        batch = missing_spot[start_i : start_i + chunk_size]
-                        fetched_c = fetch_candles_batch(
-                            batch, access_token, provider=api_provider,
-                            scan_tf=cur_sf["scan_tf"], bo_mode=cur_sf["bo_period"], max_back_days=bd_max,
-                            max_workers=16,
-                        )
-                        merged_c.update(fetched_c)
-                        done = min(start_i + chunk_size, len(missing_spot))
-                        prog.progress(done / len(missing_spot), text=f"Loading candles {done}/{len(missing_spot)}...")
-                    prog.empty()
-                    st.session_state["_candles_stocks"] = merged_c
-                    st.rerun()
+            cm_ohlc_map = extract_cm_ohlc_from_bhavcopy(FILES["CM_Bhavcopy"], bo_mode=cur_sf["bo_period"])
 
-            if cur_sf["show_vt"] and use_candles and access_token:
-                with st.expander("📊 Q-Trend Value Table (Chart vs HTF)", expanded=True):
-                    _render_value_table(stock_insts, cur_sf, api_provider, access_token, bench_inst, df_bench_scan)
+            if not access_token and not cm_ohlc_map:
+                st.warning(
+                    "No live API session and no CM Bhavcopy loaded. Log in via Definedge/Upstox "
+                    "OR click Fetch under '1. Equity (CM) Bhavcopy' in the sidebar."
+                )
+                return
 
-            _render_kpis(df_stocks, cur_sf, scope_label=scope_label)
-            _render_styled_table(
-                f"STOCKS: {scope_label}  |  TF: {cur_sf['scan_tf']}",
-                df_stocks, cur_sf, key_prefix="qt_stocks", include_fo_cols=False,
-            )
+            if cur_sf["show_stock_tb"]:
+                if cur_sf.get("use_stock_group", False):
+                    _spot_opts = ["All Spot", "Selected Group"]
+                    _spot_saved = st.session_state.get("_spot_scope_choice", "Selected Group")
+                    spot_scope = st.radio(
+                        "Spot Scope",
+                        options=_spot_opts,
+                        index=_spot_opts.index(_spot_saved) if _spot_saved in _spot_opts else 1,
+                        horizontal=True,
+                        format_func=lambda x: f"Selected Group ({cur_sf['group_sel']})" if x == "Selected Group" else x,
+                        on_change=lambda: st.session_state.__setitem__("_spot_scope_choice", st.session_state.get("spot_scope_radio_grp", "Selected Group")),
+                        key="spot_scope_radio_grp",
+                        label_visibility="collapsed",
+                    )
+                else:
+                    spot_scope = "All Spot"
+                use_spot_group = spot_scope == "Selected Group"
+                if use_spot_group:
+                    stock_syms = _get_group_symbols(cur_sf["group_sel"])
+                    scope_label = cur_sf["group_sel"]
+                else:
+                    stock_syms = _get_all_fo_stock_symbols(fo_json_df)
+                    scope_label = "All Spot"
 
-        if cur_sf["show_idx_tb"]:
-            idx_insts = resolve_index_instruments(idx_df)
+                stock_insts = resolve_stock_instruments(stock_syms, eq_df)
+                df_stocks = run_equity_index_scan(
+                    stock_insts, cur_sf, api_provider, access_token, ws_creds,
+                    use_candles=use_candles, cm_ohlc_map=cm_ohlc_map, df_bench=df_bench_live,
+                    fetch_live=should_fetch, cache_label="stocks",
+                    auto_fetch_candles=True,
+                )
+
+                loaded_spot_c = st.session_state.get("_candles_stocks", {})
+                spot_ltp_map = st.session_state.get("_ltp_snap_stocks", {})
+                key_field = _key_field(api_provider)
+                missing_spot = [i for i in stock_insts if i["symbol"] not in loaded_spot_c]
+                if cur_sf.get("use_ltp_flt"):
+                    min_l = float(cur_sf.get("ltp_flt_val", 0.0))
+                    flt_missing = [i for i in missing_spot if spot_ltp_map.get(i[key_field], 0.0) > min_l]
+                    if flt_missing:
+                        missing_spot = flt_missing
+                loaded_spot_cnt = sum(1 for i in stock_insts if i["symbol"] in loaded_spot_c)
+
+                if not use_spot_group or cur_sf["group_sel"] == "All Groups":
+                    sc1, sc2 = st.columns([3.8, 2.2], vertical_alignment="center")
+                    sc1.caption(
+                        f"Scope: **{scope_label}** ({len(stock_insts)} stocks) · TF: **{cur_sf['scan_tf']}** · "
+                        f"Candles loaded: **{loaded_spot_cnt}/{len(stock_insts)}**"
+                        + (f" — click button to retry {len(missing_spot)} missing rows" if (access_token and missing_spot) else "")
+                    )
+                    if access_token and missing_spot and sc2.button(
+                        f"⚡ Retry Missing Candles ({len(missing_spot)})",
+                        key="spot_scan_candles_btn",
+                        use_container_width=True,
+                    ):
+                        bd_max = max(int(cur_sf["cr_back_days"]), int(cur_sf["st_cr_back_days"]))
+                        merged_c = dict(loaded_spot_c)
+                        prog = st.progress(0.0, text=f"Loading candles 0/{len(missing_spot)}...")
+                        chunk_size = 20
+                        for start_i in range(0, len(missing_spot), chunk_size):
+                            batch = missing_spot[start_i : start_i + chunk_size]
+                            fetched_c = fetch_candles_batch(
+                                batch, access_token, provider=api_provider,
+                                scan_tf=cur_sf["scan_tf"], bo_mode=cur_sf["bo_period"], max_back_days=bd_max,
+                                use_disk_cache=False,
+                            )
+                            merged_c.update(fetched_c)
+                            done = min(start_i + chunk_size, len(missing_spot))
+                            prog.progress(done / len(missing_spot), text=f"Loading candles {done}/{len(missing_spot)}...")
+                        prog.empty()
+                        st.session_state["_candles_stocks"] = merged_c
+                        st.rerun()
+
+                if cur_sf["show_vt"] and use_candles and access_token:
+                    with st.expander("📊 Q-Trend Value Table (Chart vs HTF)", expanded=True):
+                        _render_value_table(stock_insts, cur_sf, api_provider, access_token, bench_inst, df_bench_live)
+
+                _render_kpis(df_stocks, cur_sf, scope_label=scope_label)
+
+            df_idx = pd.DataFrame()
             idx_sf = dict(cur_sf, use_ltp_flt=False)
-            df_idx = run_equity_index_scan(
-                idx_insts, idx_sf, api_provider, access_token, ws_creds,
-                use_candles=use_candles, cm_ohlc_map={}, df_bench=df_bench_scan,
-                fetch_live=should_fetch, cache_label="indices",
-            )
-            if not cur_sf["show_stock_tb"] and not df_idx.empty:
-                _render_kpis(df_idx, idx_sf, scope_label="Sector Indices")
-            _render_styled_table(
-                f"INDICES  |  TF: {cur_sf['scan_tf']}",
-                df_idx, idx_sf, key_prefix="qt_indices", include_fo_cols=False,
-            )
+            if cur_sf["show_idx_tb"]:
+                idx_insts = resolve_index_instruments(idx_df)
+                df_idx = run_equity_index_scan(
+                    idx_insts, idx_sf, api_provider, access_token, ws_creds,
+                    use_candles=use_candles, cm_ohlc_map={}, df_bench=df_bench_live,
+                    fetch_live=should_fetch, cache_label="indices",
+                )
+                if not cur_sf["show_stock_tb"] and not df_idx.empty:
+                    _render_kpis(df_idx, idx_sf, scope_label="Sector Indices")
 
-    render_eq_tab()
+            if cur_sf["show_stock_tb"] and cur_sf["show_idx_tb"]:
+                c_stk, c_idx = st.columns(2)
+                with c_stk:
+                    _render_styled_table(
+                        f"STOCKS: {scope_label}  |  TF: {cur_sf['scan_tf']}",
+                        df_stocks, cur_sf, key_prefix="qt_stocks", include_fo_cols=False,
+                    )
+                with c_idx:
+                    _render_styled_table(
+                        f"INDICES  |  TF: {cur_sf['scan_tf']}",
+                        df_idx, idx_sf, key_prefix="qt_indices", include_fo_cols=False,
+                    )
+            elif cur_sf["show_stock_tb"]:
+                _render_styled_table(
+                    f"STOCKS: {scope_label}  |  TF: {cur_sf['scan_tf']}",
+                    df_stocks, cur_sf, key_prefix="qt_stocks", include_fo_cols=False,
+                )
+            elif cur_sf["show_idx_tb"]:
+                _render_styled_table(
+                    f"INDICES  |  TF: {cur_sf['scan_tf']}",
+                    df_idx, idx_sf, key_prefix="qt_indices", include_fo_cols=False,
+                )
+
+        render_eq_tab()
 
 with tab_fo:
     if not is_options_tab:
@@ -2253,8 +2327,22 @@ with tab_fo:
         else:
             @st.fragment(run_every=run_every)
             def render_fo_tab() -> None:
+                outer_ran_fo = st.session_state.pop("_outer_ran_fo", False)
+                should_fetch_fo = force_refresh or (not outer_ran_fo) or (not st.session_state.get("_fo_loaded_once", False))
+                st.session_state["_fo_loaded_once"] = True
+
                 cur_sf = st.session_state.get("qt_filters", dict(DEFAULT_FILTERS))
                 fo_sf = dict(cur_sf, use_ltp_flt=False)
+                cur_max_bd = max(int(fo_sf["cr_back_days"]), int(fo_sf["st_cr_back_days"]))
+                df_bench_live = (
+                    _ensure_benchmark_candles(
+                        bench_inst, api_provider, access_token,
+                        scan_tf=fo_sf["scan_tf"], bo_period=fo_sf["bo_period"],
+                        max_back_days=cur_max_bd, force_fetch=should_fetch_fo,
+                    )
+                    if (use_candles and access_token)
+                    else df_bench_scan
+                )
 
                 if fo_sf.get("use_stock_group", False):
                     _fo_opts = ["All F&O", "Selected Group"]
@@ -2293,11 +2381,10 @@ with tab_fo:
 
                 df_res = run_fo_qtrend_scan(
                     scoped_df, fo_sf, api_provider, access_token, ws_creds,
-                    use_candles=use_candles, df_bench=df_bench_scan,
-                    fetch_live=force_refresh or (not st.session_state.get("_fo_loaded_once", False)),
-                    auto_fetch_candles=use_group_scope or (len(scoped_df) <= 60),
+                    use_candles=use_candles, df_bench=df_bench_live,
+                    fetch_live=should_fetch_fo,
+                    auto_fetch_candles=True,
                 )
-                st.session_state["_fo_loaded_once"] = True
                 exp_str = target_exp.strftime("%d-%b-%Y") if target_exp is not None else ""
 
                 key_field = _key_field(api_provider)
@@ -2311,7 +2398,7 @@ with tab_fo:
 
                 fc1, fc2 = st.columns([3.8, 2.2], vertical_alignment="center")
                 missing_hint = (
-                    f' · <span style="color:{THEME["kpi_blue"]};font-weight:600;">Click Load All to populate {len(missing_recs)} remaining rows</span>'
+                    f' · <span style="color:{THEME["kpi_blue"]};font-weight:600;">Click Retry to re-fetch {len(missing_recs)} missing contracts</span>'
                     if (access_token and missing_recs)
                     else ""
                 )
@@ -2324,14 +2411,14 @@ with tab_fo:
                     unsafe_allow_html=True,
                 )
                 if access_token and missing_recs and fc2.button(
-                    f"⚡ Load All Candles ({len(missing_recs)})",
+                    f"⚡ Retry Missing Candles ({len(missing_recs)})",
                     key="fo_scan_candles_btn",
                     use_container_width=True,
                 ):
                     bd_max = max(int(fo_sf["cr_back_days"]), int(fo_sf["st_cr_back_days"]))
                     merged_c = dict(st.session_state.get("_fo_candles", {}))
                     prog = st.progress(0.0, text=f"Loading option candles 0/{len(missing_recs)}...")
-                    chunk_size = 32
+                    chunk_size = 20
                     for start_i in range(0, len(missing_recs), chunk_size):
                         batch_recs = missing_recs[start_i : start_i + chunk_size]
                         insts = [
@@ -2346,7 +2433,7 @@ with tab_fo:
                         cmap = fetch_candles_batch(
                             insts, access_token, provider=api_provider,
                             scan_tf=fo_sf["scan_tf"], bo_mode=fo_sf["bo_period"], max_back_days=bd_max,
-                            max_workers=16,
+                            use_disk_cache=False,
                         )
                         merged_c.update(cmap)
                         done = min(start_i + chunk_size, len(missing_recs))

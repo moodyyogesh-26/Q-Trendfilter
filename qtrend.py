@@ -378,7 +378,7 @@ def format_bo_time(ts_ms: int, ref_date_key: Tuple[int, int, int]) -> str:
 
 
 def is_recent_timestamp(ts_ms: int, scan_tf: str, ref_ms: int) -> bool:
-    """Match f_is_recent: 5m -> <=15 min, 15m -> <=30 min, 30m -> <=60 min, 60m -> <=120 min."""
+    """Match f_is_recent in Q-Trend.txt: 5m -> <=15 min, 15m -> <=30 min."""
     if not ts_ms or ts_ms <= 0:
         return False
     elapsed_min = (ref_ms - ts_ms) / 60000.0
@@ -499,8 +499,9 @@ def analyze_symbol_from_candles(
 
     # Apply live LTP to the current forming bar BEFORE computing ST/RSI/OBV/RS/BO
     # so every indicator stays synced with TradingView's live candle.
-    # (Never mutates prior-day array slots used when Back Days > 0.)
-    if is_live_session:
+    # Guard date match so prior trading day's close is never overwritten on holidays
+    # or before today's first candle arrives.
+    if is_live_session and ts_list[-1].date() == now_ist.date():
         lp = float(live_ltp)
         c_arr[-1] = lp
         if lp > h_arr[-1]:
