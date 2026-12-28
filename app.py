@@ -622,7 +622,7 @@ DEFAULT_FILTERS: Dict[str, Any] = {
     "cr_back_days": 0,
     "st_cr_back_days": 0,
     # Filter Settings
-    "dx_both_st_cross": False,
+    "dx_both_st_cross": True,
     "hl_st_cr": False,
     "use_st_flt": False,
     "use_rsi_flt": False,
@@ -808,8 +808,8 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
         st.caption("Filter Settings")
         dx_both_st_cross = st.checkbox(
             "DX-Trend: ST Cross Mode",
-            value=bool(sf.get("dx_both_st_cross", False)),
-            help="ON = ST(10,1) crossing ST(10,3) line crossover. OFF = Price crossing ST(10,3) flip (classic Q-Trend.txt).",
+            value=bool(sf.get("dx_both_st_cross", True)),
+            help="ON = ST(10,1) crossing ST(10,3) line crossover. OFF = Price crossing ST(10,3) flip.",
             key="qtw_dx_cross_mode",
         )
         use_st_flt = st.checkbox(
@@ -2242,7 +2242,7 @@ def run_equity_index_scan(
                 sym, c_last_ts, len(df_c), c_last_c, round(live_p, 2), bench_last_ts, bench_last_c,
                 sf["scan_tf"], sf["bo_period"], float(sf["bo_candle_size"]),
                 int(sf["cr_back_days"]), int(sf["st_cr_back_days"]),
-                bool(sf.get("dx_both_st_cross", False)),
+                bool(sf.get("dx_both_st_cross", True)),
             )
             row = analysis_cache.get(a_key)
             if row is None:
@@ -2256,7 +2256,7 @@ def run_equity_index_scan(
                     cr_back_days=int(sf["cr_back_days"]),
                     st_cr_back_days=int(sf["st_cr_back_days"]),
                     live_ltp=live_p if live_p > 0 else None,
-                    dx_both_st_cross=bool(sf.get("dx_both_st_cross", False)),
+                    dx_both_st_cross=bool(sf.get("dx_both_st_cross", True)),
                 )
                 analysis_cache[a_key] = row
         else:
@@ -2414,7 +2414,7 @@ def run_fo_qtrend_scan(
                 k, c_last_ts, len(df_c), c_last_c, round(live_p, 2), bench_last_ts, bench_last_c,
                 sf["scan_tf"], sf["bo_period"], float(sf["bo_candle_size"]),
                 int(sf["cr_back_days"]), int(sf["st_cr_back_days"]),
-                bool(sf.get("dx_both_st_cross", False)),
+                bool(sf.get("dx_both_st_cross", True)),
             )
             cached_res = analysis_cache.get(a_key)
             if cached_res is None:
@@ -2428,7 +2428,7 @@ def run_fo_qtrend_scan(
                     cr_back_days=int(sf["cr_back_days"]),
                     st_cr_back_days=int(sf["st_cr_back_days"]),
                     live_ltp=live_p if live_p > 0 else None,
-                    dx_both_st_cross=bool(sf.get("dx_both_st_cross", False)),
+                    dx_both_st_cross=bool(sf.get("dx_both_st_cross", True)),
                 )
                 analysis_cache[a_key] = cached_res
             res = dict(cached_res)
