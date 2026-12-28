@@ -783,8 +783,30 @@ def analyze_symbol_from_candles(
         d3 = int(st3_dir[i])
         st_state = 1 if (d1 == -1 and d3 == -1) else (-1 if (d1 == 1 and d3 == 1) else 0)
 
-        st3_cross = (i > 0) and (d3 != prev_st3_dir)
-        st3_cross_dir = 1 if d3 == -1 else -1
+        # DX-Trend: exact ST(10,1) crossing ST(10,3) line crossover
+        s1_v = st1_val_arr[i]
+        s3_v = st3_val_arr[i]
+        if (
+            i > 0
+            and not np.isnan(s1_v)
+            and not np.isnan(s3_v)
+            and not np.isnan(st1_val_arr[i - 1])
+            and not np.isnan(st3_val_arr[i - 1])
+        ):
+            p_s1 = st1_val_arr[i - 1]
+            p_s3 = st3_val_arr[i - 1]
+            if s1_v > s3_v and p_s1 <= p_s3:
+                st3_cross = True
+                st3_cross_dir = 1
+            elif s1_v < s3_v and p_s1 >= p_s3:
+                st3_cross = True
+                st3_cross_dir = -1
+            else:
+                st3_cross = False
+                st3_cross_dir = 0
+        else:
+            st3_cross = False
+            st3_cross_dir = 0
 
         r_val = float(rsi_arr[i]) if not np.isnan(rsi_arr[i]) else np.nan
         obv_val = float(obv_arr[i])

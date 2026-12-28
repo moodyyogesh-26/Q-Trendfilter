@@ -799,14 +799,14 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
             "DX-Trend Back",
             min_value=0, max_value=28, value=int(sf["st_cr_back_days"]),
             step=1,
-            help="Previous trading days for DX-Trend column (0 = Today).",
+            help="Previous trading days for DX-Trend ST(10,1) x ST(10,3) crossover column (0 = Today).",
             key="qtw_dx_bd",
         )
 
         st.markdown("---")
         st.caption("Filter Settings")
         use_st_flt = st.checkbox(
-            "Show Only +/- DX-Trend",
+            "Show Only +/- Both ST",
             value=bool(sf["use_st_flt"]),
             help="Only show symbols where price is above both Supertrends or below both Supertrends.",
             key="qtw_st_flt",
@@ -1886,7 +1886,7 @@ def _render_kpis(df_raw: pd.DataFrame, sf: Dict[str, Any], scope_label: Optional
     if sf["use_ltp_flt"]:
         chips.append(f"LTP > {sf['ltp_flt_val']:.0f}")
     if sf["use_st_flt"]:
-        chips.append("+/- DX-Trend Only")
+        chips.append("+/- Both ST Only")
     if sf["use_rsi_flt"]:
         chips.append(f"RSI {sf['rsi_min']:.0f}–{sf['rsi_max']:.0f}")
     if sf["use_time_flt"]:
