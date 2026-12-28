@@ -72,6 +72,7 @@ from qtrend import (
     _ts_to_epoch_ns,
     analyze_symbol_from_candles,
     analyze_symbol_from_ohlc,
+    build_hover_chart_data,
     compute_value_table_metrics,
     compute_vt_metrics_fast,
     fast_resample_ohlcv,
@@ -613,7 +614,7 @@ def render_header(
 DEFAULT_FILTERS: Dict[str, Any] = {
     "search": "",
     "scan_tf": "5",
-    "htf_tf": "60",
+    "htf_tf": "15",
     "use_stock_group": False,
     "group_sel": "High Alpha 1",
     "sort_by": "Percentage",
@@ -648,6 +649,17 @@ DEFAULT_FILTERS: Dict[str, Any] = {
     "show_TZero": True,
     "show_bo_col": True,
     "time_rows_filled": False,
+    # Hover Chart Mode
+    "hc_chart_mode": True,
+    "hc_double_chart": False,
+    "hc_show_cloud": False,
+    "hc_show_mini_tbl": False,
+    "hc_show_rsi": True,
+    "hc_show_obv": True,
+    "hc_show_rs": True,
+    "hc_show_price_line": True,
+    "hc_bars": 65,
+    "hc_width": 440,
     # Options-only
     "layout": "↔️ Split",
     "min_strike": "1000",
@@ -757,8 +769,8 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
         htf_tf = ht2.selectbox(
             "HTF",
             options=HTF_OPTIONS,
-            index=HTF_OPTIONS.index(sf["htf_tf"]) if sf["htf_tf"] in HTF_OPTIONS else 2,
-            help="Higher Timeframe shown in the hover Q-Trend Value Table card.",
+            index=HTF_OPTIONS.index(sf["htf_tf"]) if sf["htf_tf"] in HTF_OPTIONS else HTF_OPTIONS.index("15"),
+            help="Higher Timeframe shown in the hover Q-Trend Value Table & Double Chart.",
             label_visibility="collapsed",
             key="qtw_htf",
         )
@@ -766,7 +778,7 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
         scan_tf = c1.selectbox(
             "Scan TF",
             options=SCAN_TF_OPTIONS,
-            index=SCAN_TF_OPTIONS.index(sf["scan_tf"]) if sf["scan_tf"] in SCAN_TF_OPTIONS else 0,
+            index=SCAN_TF_OPTIONS.index(sf["scan_tf"]) if sf["scan_tf"] in SCAN_TF_OPTIONS else SCAN_TF_OPTIONS.index("5"),
             key="qtw_tf",
         )
         sort_by = c2.selectbox(
@@ -821,7 +833,7 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
         hl_st_cr = st.checkbox(
             "Recent Time Highlight (DX-Trend)",
             value=bool(sf["hl_st_cr"]),
-            help="ON = Yellow highlight recent DX-Trend time; OFF = T-Zero time (5m ≤ 15m, 15m ≤ 30m).",
+            help="ON = Yellow highlight recent DX-Trend time; OFF = T-Zero time (2m ≤ 6m, 3m ≤ 9m, 5m ≤ 15m, 10m ≤ 20m, 15m ≤ 30m).",
             key="qtw_hl_dx",
         )
 
@@ -889,6 +901,31 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
             key="qtw_fill",
         )
 
+        hc_chart_mode = st.checkbox(
+            "Chart Hover Mode",
+            value=bool(sf.get("hc_chart_mode", True)),
+            help="ON = TradingView-style candlestick chart hover on Symbol. OFF = compact Metric hover card.",
+            key="qtw_hc_mode",
+        )
+        with st.expander("Hover Chart Settings", expanded=False):
+            hc_double_chart = st.checkbox(
+                "Double Chart (Scan TF | HTF)",
+                value=bool(sf.get("hc_double_chart", False)),
+                help="Show Scan TF and HTF charts side by side on Symbol hover. (15/30/60 resample instantly in RAM; D uses Preload HTF.)",
+                key="qtw_hc_double",
+            )
+            hcc1, hcc2 = st.columns(2)
+            hc_show_cloud = hcc1.checkbox("ST Fill Cloud", value=bool(sf.get("hc_show_cloud", False)), key="qtw_hc_cloud")
+            hc_show_mini_tbl = hcc2.checkbox("Mini Table Overlay", value=bool(sf.get("hc_show_mini_tbl", False)), key="qtw_hc_mini")
+            hcc3, hcc4 = st.columns(2)
+            hc_show_rsi = hcc3.checkbox("Show RSI (21)", value=bool(sf.get("hc_show_rsi", True)), key="qtw_hc_rsi")
+            hc_show_obv = hcc4.checkbox("Show OBV (50)", value=bool(sf.get("hc_show_obv", True)), key="qtw_hc_obv")
+            hcc5, hcc6 = st.columns(2)
+            hc_show_rs = hcc5.checkbox("Show RS / NIFTY", value=bool(sf.get("hc_show_rs", True)), key="qtw_hc_rs")
+            hc_show_price_line = hcc6.checkbox("Price Line", value=bool(sf.get("hc_show_price_line", True)), key="qtw_hc_pline")
+            hc_bars = st.slider("Candles Shown", min_value=25, max_value=120, value=int(sf.get("hc_bars", 65)), step=5, key="qtw_hc_bars")
+            hc_width = st.slider("Chart Width (px)", min_value=220, max_value=820, value=int(sf.get("hc_width", 440)), step=20, key="qtw_hc_width")
+
         st.caption("Scrip Columns", help="TV: Tradingview Scrip · TP: Trade Point Scrip · Broker: Broker Scrip")
         sc1, sc2, sc3 = st.columns(3)
         chk_tv = sc1.checkbox("TV", value=bool(sf["chk_tv"]), key="qtw_tv")
@@ -931,6 +968,16 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
             "show_TZero": show_TZero,
             "show_bo_col": show_bo_col,
             "time_rows_filled": time_rows_filled,
+            "hc_chart_mode": hc_chart_mode,
+            "hc_double_chart": hc_double_chart,
+            "hc_show_cloud": hc_show_cloud,
+            "hc_show_mini_tbl": hc_show_mini_tbl,
+            "hc_show_rsi": hc_show_rsi,
+            "hc_show_obv": hc_show_obv,
+            "hc_show_rs": hc_show_rs,
+            "hc_show_price_line": hc_show_price_line,
+            "hc_bars": int(hc_bars),
+            "hc_width": int(hc_width),
             "layout": layout_view,
             "min_strike": min_strike,
             "max_lot": max_lot,
@@ -1089,11 +1136,12 @@ def _render_styled_table(
         now_ist = get_ist_now()
         hm_now = (now_ist.hour, now_ist.minute)
         is_live_hm = now_ist.weekday() < 5 and (9, 15) <= hm_now <= (15, 30)
-        window_min = 15.0 if sf["scan_tf"] == "5" else 30.0
+        _win_map = {"2": 6.0, "3": 9.0, "5": 15.0, "10": 20.0, "15": 30.0}
+        window_min = _win_map.get(str(sf["scan_tf"]), 30.0)
         now_ms = int(now_ist.timestamp() * 1000)
 
         def _calc_recent_mask(flag_key: str, ms_key: str) -> np.ndarray:
-            if is_live_hm and ms_key in meta_df.columns and sf["scan_tf"] in ("5", "15"):
+            if is_live_hm and ms_key in meta_df.columns and str(sf["scan_tf"]) in _win_map:
                 ts_arr = meta_df[ms_key].to_numpy(dtype=np.int64)
                 elapsed = (now_ms - ts_arr) / 60000.0
                 return (ts_arr > 0) & (elapsed >= 0.0) & (elapsed <= window_min)
@@ -1184,7 +1232,7 @@ def _render_styled_table(
         s_m, h_m = int(scan_tf), int(htf)
         return h_m >= s_m and (h_m % s_m == 0)
 
-    htf_lbl = str(sf.get("htf_tf", "60"))
+    htf_lbl = str(sf.get("htf_tf", "15"))
     scan_lbl = str(sf.get("scan_tf", "5"))
     can_resample = _can_resample_htf(scan_lbl, htf_lbl)
     htf_cache = st.session_state.setdefault("_vt_htf_cache", {})
@@ -1368,7 +1416,84 @@ def _render_styled_table(
 
     green_bg, red_bg, gray_bg = t["green_bg"], t["red_bg"], t["gray_bg"]
     kpi_g, kpi_r = t["kpi_green"], t["kpi_red"]
+    hc_mode = bool(sf.get("hc_chart_mode", True))
+    hc_double = bool(sf.get("hc_double_chart", False))
+    hc_bars = int(sf.get("hc_bars", 65))
+    hc_cache = st.session_state.setdefault("_hc_cache", {})
+    if len(hc_cache) > 2500:
+        hc_cache.clear()
+    scan_b_ts_ns: Optional[np.ndarray] = None
+    scan_b_close: Optional[np.ndarray] = None
+    scan_b_sig = (0, 0.0)
+    if hc_mode and popup_ctx is not None:
+        df_bs = popup_ctx.get("df_bench_scan")
+        if df_bs is not None and not df_bs.empty:
+            scan_b_sig = (
+                int(df_bs["timestamp"].iloc[-1].timestamp()),
+                round(float(df_bs["close"].iloc[-1]), 2),
+            )
+            scan_b_ts_ns = _ts_to_epoch_ns(df_bs["timestamp"])
+            scan_b_close = df_bs["close"].to_numpy(dtype=float)
+
+    def _get_hc_pair(m_rec: Dict[str, Any], live_p: Optional[float]):
+        if not hc_mode or popup_ctx is None:
+            return None, None
+        c_map = popup_ctx.get("candle_map") or {}
+        ck = str(m_rec.get("candle_key", m_rec.get("Symbol", "")))
+        api_p = popup_ctx["api_provider"]
+        k_field = _key_field(api_p)
+        inst_key = str(m_rec.get(k_field, "") or "")
+        lp_r = round(float(live_p), 2) if (live_p is not None and live_p > 0) else 0.0
+
+        c_scan = None
+        df_src = c_map.get(ck)
+        if df_src is not None and not df_src.empty:
+            s_len = len(df_src)
+            s_ts = int(df_src["timestamp"].iloc[-1].timestamp())
+            s_cl = round(float(df_src["close"].iloc[-1]), 2)
+            sc_key = ("sc", ck, scan_lbl, s_len, s_ts, s_cl, lp_r, scan_b_sig, hc_bars)
+            if sc_key in hc_cache:
+                c_scan = hc_cache[sc_key]
+            else:
+                c_scan = build_hover_chart_data(df_src, scan_b_ts_ns, scan_b_close, tf_label=scan_lbl, max_bars=hc_bars, live_ltp=live_p)
+                hc_cache[sc_key] = c_scan
+
+        c_htf = None
+        if hc_double:
+            if htf_lbl == scan_lbl:
+                c_htf = c_scan
+            elif can_resample and df_src is not None and not df_src.empty:
+                s_len = len(df_src)
+                s_ts = int(df_src["timestamp"].iloc[-1].timestamp())
+                s_cl = round(float(df_src["close"].iloc[-1]), 2)
+                hr_key = ("hr", ck, scan_lbl, htf_lbl, s_len, s_ts, s_cl, lp_r, b_sig_global, hc_bars)
+                if hr_key in hc_cache:
+                    c_htf = hc_cache[hr_key]
+                else:
+                    df_htf_c = fast_resample_ohlcv(df_src, htf_lbl)
+                    c_htf = build_hover_chart_data(df_htf_c, bench_ts_ns_global, bench_close_global, tf_label=htf_lbl, max_bars=hc_bars, live_ltp=live_p)
+                    hc_cache[hr_key] = c_htf
+            elif inst_key:
+                ck_htf = (inst_key, api_p, htf_lbl)
+                df_htf_c = htf_cache.get(ck_htf)
+                if df_htf_c is None and ck_htf not in htf_cache:
+                    df_htf_c = load_disk_candle_if_exists(api_p, htf_lbl, inst_key)
+                    htf_cache[ck_htf] = df_htf_c
+                if df_htf_c is not None and not df_htf_c.empty:
+                    h_len = len(df_htf_c)
+                    h_ts = int(df_htf_c["timestamp"].iloc[-1].timestamp())
+                    h_cl = round(float(df_htf_c["close"].iloc[-1]), 2)
+                    hk_key = ("hd", inst_key, api_p, htf_lbl, h_len, h_ts, h_cl, lp_r, b_sig_global, hc_bars)
+                    if hk_key in hc_cache:
+                        c_htf = hc_cache[hk_key]
+                    else:
+                        c_htf = build_hover_chart_data(df_htf_c, bench_ts_ns_global, bench_close_global, tf_label=htf_lbl, max_bars=hc_bars, live_ltp=live_p)
+                        hc_cache[hk_key] = c_htf
+
+        return c_scan, c_htf
+
     hover_payload: Dict[str, Dict[str, Any]] = {}
+    charts_payload: Dict[str, Dict[str, Any]] = {}
     body_rows: List[str] = []
 
     for r_i, (sr_idx, row_vals, m_row, st_row) in enumerate(zip(sr_indices, disp_records, meta_records, style_records)):
@@ -1447,6 +1572,14 @@ def _render_styled_table(
             },
         }
 
+        if hc_mode:
+            c_scan_d, c_htf_d = _get_hc_pair(m_row, float(ltp_v) if ltp_ok else None)
+            if c_scan_d is not None or c_htf_d is not None:
+                entry_c: Dict[str, Any] = {"s": c_scan_d}
+                if hc_double:
+                    entry_c["h"] = c_htf_d
+                charts_payload[row_id] = entry_c
+
         tds = [f'<td class="td-sr" data-val="{sr_idx}">{sr_idx}</td>']
         for col in cols:
             raw_v = row_vals[col]
@@ -1470,9 +1603,23 @@ def _render_styled_table(
     row_hover = "rgba(148,163,184,0.12)" if is_dark else "rgba(15,23,42,0.04)"
     popup_bg = "#0f172a" if is_dark else "#ffffff"
     popup_shadow = "0 14px 36px rgba(0,0,0,0.55)" if is_dark else "0 12px 32px rgba(15,23,42,0.18)"
+    min_if_h = (555 if hc_double else 590) if (hc_mode and charts_payload) else 285
     tbl_max_h = min(760, max(240, 44 + len(disp) * 33))
-    iframe_h = min(800, max(285, 52 + len(disp) * 33))
-    payload_json = json.dumps(hover_payload).replace("</", "<\\/")
+    iframe_h = min(860, max(min_if_h, 52 + len(disp) * 33))
+    payload_json = json.dumps(hover_payload, separators=(",", ":")).replace("</", "<\\/")
+    charts_json = json.dumps(charts_payload, separators=(",", ":")).replace("</", "<\\/") if hc_mode else "{}"
+    hc_cfg_json = json.dumps({
+        "chartMode": hc_mode,
+        "doubleChart": hc_double,
+        "showCloud": bool(sf.get("hc_show_cloud", False)),
+        "showMiniTbl": bool(sf.get("hc_show_mini_tbl", False)),
+        "showRsi": bool(sf.get("hc_show_rsi", True)),
+        "showObv": bool(sf.get("hc_show_obv", True)),
+        "showRs": bool(sf.get("hc_show_rs", True)),
+        "showPriceLine": bool(sf.get("hc_show_price_line", True)),
+        "chartW": int(sf.get("hc_width", 440)),
+        "dark": is_dark,
+    })
 
     html_doc = f"""<!DOCTYPE html>
 <html>
@@ -1579,6 +1726,79 @@ def _render_styled_table(
     padding: 10px 12px;
     pointer-events: none;
   }}
+  #vt-popup.hc-mode {{
+    width: auto;
+    padding: 4px;
+    border-radius: 8px;
+    background: {"#0f172a" if is_dark else "#ffffff"};
+    border: 1px solid {"#334155" if is_dark else "#cbd5e1"};
+    overflow: hidden;
+  }}
+  .hc-row {{
+    display: flex;
+    flex-direction: row;
+    align-items: stretch;
+    gap: 0;
+  }}
+  .hc-panel {{
+    position: relative;
+    line-height: 0;
+  }}
+  .hc-panel + .hc-panel {{
+    border-left: 1px solid {"#334155" if is_dark else "#cbd5e1"};
+  }}
+  .hc-empty {{
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    padding: 18px;
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.45;
+    color: {"#94a3b8" if is_dark else "#475569"};
+  }}
+  .hc-mini-wrap {{
+    position: absolute;
+    pointer-events: none;
+    z-index: 3;
+    background: {"rgba(15,23,42,0.72)" if is_dark else "rgba(255,255,255,0.65)"};
+    border: 1px solid #ffffff;
+    border-radius: 2px;
+    overflow: hidden;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.14);
+    line-height: 1.15;
+  }}
+  table.hc-mini {{
+    border-collapse: collapse;
+    font-size: 7.5px;
+    color: {"#f1f5f9" if is_dark else "#000000"};
+    white-space: nowrap;
+  }}
+  table.hc-mini th {{
+    background: rgba(0, 0, 0, 0.70);
+    color: #ffffff;
+    font-weight: 700;
+    padding: 1px 3.5px;
+    border-right: 1px solid #ffffff;
+    border-bottom: 1px solid #ffffff;
+    text-align: center;
+  }}
+  table.hc-mini th:last-child {{ border-right: none; }}
+  table.hc-mini td {{
+    padding: 1px 3.5px;
+    font-weight: 700;
+    border-top: 1px solid #ffffff;
+    border-right: 1px solid #ffffff;
+    text-align: center;
+  }}
+  table.hc-mini td:last-child {{ border-right: none; }}
+  table.hc-mini td.hc-ml {{
+    text-align: left;
+    background: {"rgba(15,23,42,0.60)" if is_dark else "rgba(255,255,255,0.50)"};
+    color: {"#e2e8f0" if is_dark else "#000000"};
+    font-weight: 600;
+  }}
   .vt-head {{
     display: flex;
     justify-content: space-between;
@@ -1621,6 +1841,8 @@ def _render_styled_table(
 <script>
 (function() {{
   const DATA = {payload_json};
+  const CHARTS = {charts_json};
+  const HC = {hc_cfg_json};
   const SCAN_TF = {json.dumps(scan_lbl)};
   const HTF_TF = {json.dumps(htf_lbl)};
   const popup = document.getElementById("vt-popup");
@@ -1633,8 +1855,381 @@ def _render_styled_table(
     }});
   }}
 
+  function fmtPx(v) {{
+    if (v === null || v === undefined || isNaN(v)) return "";
+    const av = Math.abs(v);
+    if (av >= 10000) return v.toFixed(1);
+    return v.toFixed(2);
+  }}
+
+  function fmtCompact(v) {{
+    if (v === null || v === undefined || isNaN(v)) return "0";
+    const av = Math.abs(v);
+    const pf = v < 0 ? "-" : "";
+    if (av >= 1e9) return pf + (av / 1e9).toFixed(2) + "B";
+    if (av >= 1e6) return pf + (av / 1e6).toFixed(2) + "M";
+    if (av >= 1e3) return pf + (av / 1e3).toFixed(1) + "K";
+    return pf + av.toFixed(0);
+  }}
+
+  function fmtRs(v) {{
+    if (v === null || v === undefined || isNaN(v)) return "";
+    const av = Math.abs(v);
+    if (av >= 1) return v.toFixed(2);
+    if (av >= 0.05) return v.toFixed(2);
+    return v.toFixed(3);
+  }}
+
+  function placePills(items, yMin, yMax, pillH) {{
+    const arr = items.filter(function(it) {{ return it && isFinite(it.y); }}).map(function(it) {{
+      return {{ y: Math.max(yMin, Math.min(yMax, it.y)), adjY: Math.max(yMin, Math.min(yMax, it.y)), bg: it.bg, fg: it.fg || "#ffffff", txt: it.txt, pri: it.pri || 0 }};
+    }});
+    arr.sort(function(a, b) {{ return a.adjY - b.adjY; }});
+    for (let i = 1; i < arr.length; i++) {{
+      if (arr[i].adjY - arr[i - 1].adjY < pillH + 1) {{
+        arr[i].adjY = arr[i - 1].adjY + pillH + 1;
+      }}
+    }}
+    if (arr.length && arr[arr.length - 1].adjY > yMax) {{
+      const shift = arr[arr.length - 1].adjY - yMax;
+      for (let i = arr.length - 1; i >= 0; i--) {{
+        arr[i].adjY = Math.max(yMin, arr[i].adjY - shift);
+        if (i < arr.length - 1 && arr[i + 1].adjY - arr[i].adjY < pillH + 1) {{
+          arr[i].adjY = Math.max(yMin, arr[i + 1].adjY - (pillH + 1));
+        }}
+      }}
+    }}
+    return arr;
+  }}
+
+  function renderMiniTable(d, axW, hdrH) {{
+    if (!d) return "";
+    return '<div class="hc-mini-wrap" style="left:6px;top:' + (hdrH + 3) + 'px;">' +
+      '<table class="hc-mini">' +
+      '<thead><tr><th>Metric</th><th>' + esc(SCAN_TF) + '</th><th>HTF ' + esc(HTF_TF) + '</th></tr></thead>' +
+      '<tbody>' +
+        '<tr><td class="hc-ml">ST</td><td style="background:' + d.ch.stBg + ';">' + esc(d.ch.st) + '</td><td style="background:' + d.ht.stBg + ';">' + esc(d.ht.st) + '</td></tr>' +
+        '<tr><td class="hc-ml">RSI</td><td style="background:' + d.ch.rsiBg + ';">' + esc(d.ch.rsi) + '</td><td style="background:' + d.ht.rsiBg + ';">' + esc(d.ht.rsi) + '</td></tr>' +
+        '<tr><td class="hc-ml">OBV</td><td style="background:' + d.ch.obvBg + ';">' + esc(d.ch.obv) + '</td><td style="background:' + d.ht.obvBg + ';">' + esc(d.ht.obv) + '</td></tr>' +
+        '<tr><td class="hc-ml">RS</td><td style="background:' + d.ch.rsBg + ';">' + esc(d.ch.rs) + '</td><td style="background:' + d.ht.rsBg + ';">' + esc(d.ht.rs) + '</td></tr>' +
+        '<tr><td class="hc-ml">' + esc(d.diffLabel || "Diff") + '</td><td style="background:' + d.ch.diffBg + ';">' + esc(d.ch.diff) + '</td><td style="background:' + d.ht.diffBg + ';">' + esc(d.ht.diff) + '</td></tr>' +
+      '</tbody></table></div>';
+  }}
+
+  function renderChartPanel(c, info, pw, showOverlay, emptyMsg) {{
+    const D = HC.dark;
+    const bg = D ? "#0f172a" : "#ffffff";
+    const grid = D ? "rgba(148,163,184,0.12)" : "rgba(15,23,42,0.065)";
+    const divCol = D ? "#334155" : "#cbd5e1";
+    const txtMain = D ? "#e2e8f0" : "#0f172a";
+    const txtMut = D ? "#94a3b8" : "#475569";
+    const dayCol = D ? "rgba(96,165,250,0.45)" : "rgba(37,99,235,0.48)";
+    const bullFill = D ? "#0f172a" : "#ffffff";
+    const bullEdge = D ? "#cbd5e1" : "#1e293b";
+    const bearFill = D ? "#94a3b8" : "#334155";
+    const stUp = D ? "rgba(34,197,94,0.78)" : "rgba(0,128,0,0.70)";
+    const stDn = D ? "rgba(220,38,38,0.82)" : "rgba(128,0,0,0.70)";
+    const stUpSolid = D ? "#22c55e" : "#008000";
+    const stDnSolid = D ? "#b91c1c" : "#800000";
+    const ltpCol = D ? "#e2e8f0" : "#0f172a";
+    const ltpFg = D ? "#0f172a" : "#ffffff";
+    const rsiCol = D ? "#a78bfa" : "#7c3aed";
+    const obvCol = D ? "#f87171" : "#ef4444";
+    const obvSmaCol = D ? "#38bdf8" : "#0ea5e9";
+    const rsCol = D ? "#94a3b8" : "#64748b";
+    const rsSmaCol = D ? "#60a5fa" : "#2563eb";
+
+    const lowerPanes = [];
+    if (HC.showRsi) lowerPanes.push("rsi");
+    if (HC.showObv) lowerPanes.push("obv");
+    if (HC.showRs) lowerPanes.push("rs");
+    const isDbl = HC.doubleChart;
+    const hdrH = 38;
+    const axW = 58;
+    const xH = 18;
+    const lpH = isDbl ? 54 : 62;
+    const gapH = 3;
+    const priceH = lowerPanes.length === 3 ? (isDbl ? 245 : 265) : (lowerPanes.length === 2 ? 290 : (lowerPanes.length === 1 ? 320 : 355));
+    const lowerTotal = lowerPanes.length * (lpH + gapH);
+    const svgH = hdrH + priceH + lowerTotal + xH;
+
+    if (!c || !c.bars || c.bars.length < 2) {{
+      return '<div class="hc-panel hc-empty" style="width:' + pw + 'px;height:' + svgH + 'px;">' + esc(emptyMsg || "No candle data") + '</div>';
+    }}
+
+    const bars = c.bars;
+    const n = bars.length;
+    const leftPad = 4;
+    const plotW = pw - axW - leftPad - 2;
+    const step = plotW / n;
+    const cw = Math.max(2, Math.min(8, Math.floor(step * 0.66)));
+    const cx = function(i) {{ return leftPad + (i + 0.5) * step; }};
+
+    // Price scale
+    let pMin = Infinity, pMax = -Infinity;
+    for (let i = 0; i < n; i++) {{
+      const b = bars[i];
+      if (b[3] > pMax) pMax = b[3];
+      if (b[4] < pMin) pMin = b[4];
+      if (b[6] !== null && isFinite(b[6])) {{ if (b[6] > pMax) pMax = b[6]; if (b[6] < pMin) pMin = b[6]; }}
+      if (b[8] !== null && isFinite(b[8])) {{ if (b[8] > pMax) pMax = b[8]; if (b[8] < pMin) pMin = b[8]; }}
+    }}
+    if (!isFinite(pMin) || !isFinite(pMax) || pMax <= pMin) {{ pMin = bars[n - 1][5] * 0.99; pMax = bars[n - 1][5] * 1.01 || 1; }}
+    const pPad = (pMax - pMin) * 0.06;
+    pMin -= pPad; pMax += pPad;
+    const pyTop = hdrH + 4;
+    const pyBot = hdrH + priceH - 4;
+    const yP = function(v) {{ return pyTop + (pMax - v) / (pMax - pMin) * (pyBot - pyTop); }};
+
+    const parts = [];
+    parts.push('<svg xmlns="http://www.w3.org/2000/svg" width="' + pw + '" height="' + svgH + '" viewBox="0 0 ' + pw + ' ' + svgH + '" style="display:block;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;">');
+    parts.push('<rect x="0" y="0" width="' + pw + '" height="' + svgH + '" fill="' + bg + '"/>');
+
+    // Top header legend
+    const last = bars[n - 1];
+    const prevC = bars[n - 2][5];
+    const chg = last[5] - prevC;
+    const chgPct = prevC ? (chg / prevC) * 100 : 0;
+    const chgCol = chg >= 0 ? stUp : stDn;
+    const symLbl = info ? info.name : "";
+    const chgTxt = (chg >= 0 ? "+" : "") + chg.toFixed(2) + " (" + (chgPct >= 0 ? "+" : "") + chgPct.toFixed(2) + "%)";
+    parts.push('<text x="7" y="14" font-size="10.5" font-weight="700" fill="' + txtMain + '">' + esc(symLbl) + ' · ' + esc(c.tf) + ' · NSE ' +
+      '<tspan font-weight="500" font-size="9.5" fill="' + txtMut + '"> O' + fmtPx(last[2]) + ' H' + fmtPx(last[3]) + ' L' + fmtPx(last[4]) + ' C' + fmtPx(last[5]) + ' </tspan>' +
+      '<tspan font-weight="600" font-size="9.5" fill="' + chgCol + '">' + esc(chgTxt) + '</tspan></text>');
+    const s1Bull = (c.s1 !== null) ? (last[5] > c.s1) : (c.d1 === -1);
+    const s3Bull = (c.s3 !== null) ? (last[5] > c.s3) : (c.d3 === -1);
+    const s1Col = s1Bull ? stUpSolid : stDnSolid;
+    const s3Col = s3Bull ? stUpSolid : stDnSolid;
+    parts.push('<text x="7" y="28" font-size="9.5" font-weight="600" fill="' + txtMut + '">' +
+      'ST(10,3) <tspan fill="' + s3Col + '" font-weight="700">' + (c.s3 !== null ? fmtPx(c.s3) : "—") + '</tspan>' +
+      '   ST(10,1) <tspan fill="' + s1Col + '" font-weight="700">' + (c.s1 !== null ? fmtPx(c.s1) : "—") + '</tspan></text>');
+    parts.push('<line x1="0" y1="' + hdrH + '" x2="' + pw + '" y2="' + hdrH + '" stroke="' + grid + '" stroke-width="1"/>');
+
+    // Price gridlines & right-axis tick labels
+    const nTicks = 5;
+    for (let k = 0; k <= nTicks; k++) {{
+      const v = pMin + (pMax - pMin) * (k / nTicks);
+      const yy = yP(v);
+      if (yy < pyTop + 2 || yy > pyBot - 2) continue;
+      parts.push('<line x1="' + leftPad + '" y1="' + yy.toFixed(1) + '" x2="' + (leftPad + plotW) + '" y2="' + yy.toFixed(1) + '" stroke="' + grid + '" stroke-width="1"/>');
+      parts.push('<text x="' + (leftPad + plotW + 5) + '" y="' + (yy + 3).toFixed(1) + '" font-size="9" fill="' + txtMut + '">' + fmtPx(v) + '</text>');
+    }}
+
+    // Right price axis separator
+    parts.push('<line x1="' + (leftPad + plotW) + '" y1="' + hdrH + '" x2="' + (leftPad + plotW) + '" y2="' + (svgH - xH) + '" stroke="' + divCol + '" stroke-width="0.8"/>');
+
+    // Vertical day dividers + X-axis labels
+    const xBase = svgH - xH;
+    let lastTickX = -999;
+    const dayXs = [];
+    for (let i = 0; i < n; i++) {{
+      const x = cx(i);
+      if (bars[i][1]) {{
+        dayXs.push(x);
+        parts.push('<line x1="' + x.toFixed(1) + '" y1="' + hdrH + '" x2="' + x.toFixed(1) + '" y2="' + xBase + '" stroke="' + dayCol + '" stroke-width="1" stroke-dasharray="1.5 2.5"/>');
+        parts.push('<text x="' + x.toFixed(1) + '" y="' + (xBase + 12) + '" font-size="9" font-weight="800" text-anchor="middle" fill="' + txtMain + '">' + esc(bars[i][1]) + '</text>');
+      }}
+    }}
+    const minTickGap = 54;
+    for (let i = 0; i < n; i++) {{
+      if (bars[i][1]) continue;
+      const x = cx(i);
+      if (x - lastTickX < minTickGap) continue;
+      let tooClose = false;
+      for (let d = 0; d < dayXs.length; d++) {{ if (Math.abs(x - dayXs[d]) < 26) {{ tooClose = true; break; }} }}
+      if (tooClose) continue;
+      parts.push('<text x="' + x.toFixed(1) + '" y="' + (xBase + 12) + '" font-size="8.5" text-anchor="middle" fill="' + txtMut + '">' + esc(bars[i][0]) + '</text>');
+      lastTickX = x;
+    }}
+
+    // ST Fill Zone (matches chart look.txt: CS1=gray 85, CS2=green 85, CS3=red 85)
+    if (HC.showCloud) {{
+      for (let i = 1; i < n; i++) {{
+        const a = bars[i - 1], b = bars[i];
+        if (a[6] === null || a[8] === null || b[6] === null || b[8] === null) continue;
+        let fillC;
+        if (b[7] === -1 && b[9] === -1) fillC = D ? "rgba(0,128,0,0.22)" : "rgba(0,128,0,0.15)";
+        else if (b[7] === 1 && b[9] === 1) fillC = D ? "rgba(255,0,0,0.20)" : "rgba(255,0,0,0.15)";
+        else fillC = D ? "rgba(128,128,128,0.18)" : "rgba(128,128,128,0.15)";
+        const x1 = cx(i - 1).toFixed(1), x2 = cx(i).toFixed(1);
+        const pts = x1 + "," + yP(a[6]).toFixed(1) + " " + x2 + "," + yP(b[6]).toFixed(1) + " " + x2 + "," + yP(b[8]).toFixed(1) + " " + x1 + "," + yP(a[8]).toFixed(1);
+        parts.push('<polygon points="' + pts + '" fill="' + fillC + '"/>');
+      }}
+    }}
+
+    // Candlesticks (TradingView hollow bull / charcoal filled bear)
+    for (let i = 0; i < n; i++) {{
+      const b = bars[i];
+      const o = b[2], h = b[3], l = b[4], cl = b[5];
+      const x = cx(i);
+      const isBull = cl >= o;
+      const yo = yP(o), yc = yP(cl), yh = yP(h), yl = yP(l);
+      const bTop = Math.min(yo, yc);
+      const bH = Math.max(1.2, Math.abs(yo - yc));
+      const wickC = isBull ? bullEdge : bearFill;
+      parts.push('<line x1="' + x.toFixed(1) + '" y1="' + yh.toFixed(1) + '" x2="' + x.toFixed(1) + '" y2="' + yl.toFixed(1) + '" stroke="' + wickC + '" stroke-width="0.9"/>');
+      if (isBull) {{
+        parts.push('<rect x="' + (x - cw / 2).toFixed(1) + '" y="' + bTop.toFixed(1) + '" width="' + cw + '" height="' + bH.toFixed(1) + '" fill="' + bullFill + '" stroke="' + bullEdge + '" stroke-width="0.9"/>');
+      }} else {{
+        parts.push('<rect x="' + (x - cw / 2).toFixed(1) + '" y="' + bTop.toFixed(1) + '" width="' + cw + '" height="' + bH.toFixed(1) + '" fill="' + bearFill + '" stroke="' + bearFill + '" stroke-width="0.5"/>');
+      }}
+    }}
+
+    // Dual Supertrend lines — exact chart look.txt style:
+    // plot.style_line (continuous across flips), linewidth=1, color = close > ST ? green(30) : maroon(30), no flip dots
+    function drawStLine(valIdx) {{
+      for (let i = 1; i < n; i++) {{
+        const pv = bars[i - 1][valIdx], cv = bars[i][valIdx];
+        if (pv === null || cv === null || !isFinite(pv) || !isFinite(cv)) continue;
+        const col = (bars[i][5] > cv) ? stUp : stDn;
+        parts.push('<line x1="' + cx(i - 1).toFixed(1) + '" y1="' + yP(pv).toFixed(1) + '" x2="' + cx(i).toFixed(1) + '" y2="' + yP(cv).toFixed(1) + '" stroke="' + col + '" stroke-width="1"/>');
+      }}
+    }}
+    drawStLine(8); // Slow ST (10,3)
+    drawStLine(6); // Fast ST (10,1)
+
+    // Horizontal dotted LTP line
+    const yLtp = yP(last[5]);
+    if (HC.showPriceLine) {{
+      parts.push('<line x1="' + leftPad + '" y1="' + yLtp.toFixed(1) + '" x2="' + (leftPad + plotW) + '" y2="' + yLtp.toFixed(1) + '" stroke="' + ltpCol + '" stroke-width="0.9" stroke-dasharray="1.5 2"/>');
+    }}
+
+    // Right-axis price pills (de-overlapped)
+    const pPills = [
+      {{ y: yLtp, bg: ltpCol, fg: ltpFg, txt: fmtPx(last[5]), pri: 2 }}
+    ];
+    if (c.s1 !== null) pPills.push({{ y: yP(c.s1), bg: s1Bull ? stUpSolid : stDnSolid, fg: "#ffffff", txt: fmtPx(c.s1), pri: 1 }});
+    if (c.s3 !== null) pPills.push({{ y: yP(c.s3), bg: s3Bull ? stUpSolid : stDnSolid, fg: "#ffffff", txt: fmtPx(c.s3), pri: 0 }});
+    const placedP = placePills(pPills, pyTop + 7, pyBot - 7, 13);
+    for (let i = 0; i < placedP.length; i++) {{
+      const p = placedP[i];
+      parts.push('<rect x="' + (leftPad + plotW + 1) + '" y="' + (p.adjY - 6.5).toFixed(1) + '" width="' + (axW - 3) + '" height="13" rx="2" fill="' + p.bg + '"/>');
+      parts.push('<text x="' + (leftPad + plotW + axW / 2) + '" y="' + (p.adjY + 3).toFixed(1) + '" font-size="8.6" font-weight="700" text-anchor="middle" fill="' + p.fg + '">' + esc(p.txt) + '</text>');
+    }}
+
+    // Stacked lower indicator panes
+    let curY = hdrH + priceH;
+    for (let pi = 0; pi < lowerPanes.length; pi++) {{
+      const pType = lowerPanes[pi];
+      parts.push('<line x1="0" y1="' + curY + '" x2="' + pw + '" y2="' + curY + '" stroke="' + divCol + '" stroke-width="0.9"/>');
+      const pTop = curY + 13;
+      const pBot = curY + lpH - 4;
+      const pMidY = (pTop + pBot) / 2;
+
+      if (pType === "rsi") {{
+        let rMin = 28, rMax = 72;
+        for (let i = 0; i < n; i++) {{
+          const rv = bars[i][10];
+          if (rv !== null && isFinite(rv)) {{ if (rv < rMin) rMin = rv; if (rv > rMax) rMax = rv; }}
+        }}
+        rMin -= 4; rMax += 4;
+        const yR = function(v) {{ return pTop + (rMax - v) / (rMax - rMin) * (pBot - pTop); }};
+        const y50 = yR(50);
+        parts.push('<line x1="' + leftPad + '" y1="' + y50.toFixed(1) + '" x2="' + (leftPad + plotW) + '" y2="' + y50.toFixed(1) + '" stroke="' + txtMut + '" stroke-width="0.7" stroke-dasharray="3 3" opacity="0.65"/>');
+        let dR = "";
+        for (let i = 0; i < n; i++) {{
+          const rv = bars[i][10];
+          if (rv === null || !isFinite(rv)) continue;
+          dR += (dR ? "L" : "M") + cx(i).toFixed(1) + "," + yR(rv).toFixed(1);
+        }}
+        if (dR) parts.push('<path d="' + dR + '" fill="none" stroke="' + rsiCol + '" stroke-width="1.15"/>');
+        parts.push('<text x="7" y="' + (curY + 10) + '" font-size="8.7" font-weight="600" fill="' + txtMut + '">RSI (21) <tspan fill="' + rsiCol + '" font-weight="700">' + c.rsi.toFixed(2) + '</tspan></text>');
+        const rp = placePills([{{ y: yR(c.rsi), bg: rsiCol, txt: c.rsi.toFixed(2) }}], pTop + 4, pBot - 2, 12);
+        if (rp.length) {{
+          parts.push('<rect x="' + (leftPad + plotW + 1) + '" y="' + (rp[0].adjY - 6).toFixed(1) + '" width="' + (axW - 3) + '" height="12" rx="2" fill="' + rp[0].bg + '"/>');
+          parts.push('<text x="' + (leftPad + plotW + axW / 2) + '" y="' + (rp[0].adjY + 3).toFixed(1) + '" font-size="8.4" font-weight="700" text-anchor="middle" fill="#fff">' + rp[0].txt + '</text>');
+        }}
+      }} else if (pType === "obv") {{
+        parts.push('<text x="7" y="' + (curY + 10) + '" font-size="8.7" font-weight="600" fill="' + txtMut + '">OBV (SMA, 50) <tspan fill="' + obvCol + '" font-weight="700">' + esc(c.obv_t) + '</tspan> <tspan fill="' + obvSmaCol + '" font-weight="700">' + esc(c.obv50_t) + '</tspan></text>');
+        if (!c.hv) {{
+          parts.push('<text x="' + (leftPad + plotW / 2) + '" y="' + (pMidY + 3) + '" font-size="9" text-anchor="middle" fill="' + txtMut + '">No volume data</text>');
+        }} else {{
+          let oMin = Infinity, oMax = -Infinity;
+          for (let i = 0; i < n; i++) {{
+            const a = bars[i][11], b = bars[i][12];
+            if (a !== null && isFinite(a)) {{ if (a < oMin) oMin = a; if (a > oMax) oMax = a; }}
+            if (b !== null && isFinite(b)) {{ if (b < oMin) oMin = b; if (b > oMax) oMax = b; }}
+          }}
+          if (!isFinite(oMin) || oMax <= oMin) {{ oMin = -1; oMax = 1; }}
+          const oPad = (oMax - oMin) * 0.1; oMin -= oPad; oMax += oPad;
+          const yO = function(v) {{ return pTop + (oMax - v) / (oMax - oMin) * (pBot - pTop); }};
+          let dO = "", dS = "";
+          for (let i = 0; i < n; i++) {{
+            const a = bars[i][11], b = bars[i][12];
+            if (a !== null && isFinite(a)) dO += (dO ? "L" : "M") + cx(i).toFixed(1) + "," + yO(a).toFixed(1);
+            if (b !== null && isFinite(b)) dS += (dS ? "L" : "M") + cx(i).toFixed(1) + "," + yO(b).toFixed(1);
+          }}
+          if (dS) parts.push('<path d="' + dS + '" fill="none" stroke="' + obvSmaCol + '" stroke-width="1.15"/>');
+          if (dO) parts.push('<path d="' + dO + '" fill="none" stroke="' + obvCol + '" stroke-width="1.05"/>');
+          const lvO = bars[n - 1][11], lvS = bars[n - 1][12];
+          const op = placePills([
+            (lvO !== null && isFinite(lvO)) ? {{ y: yO(lvO), bg: obvCol, txt: fmtCompact(lvO) }} : null,
+            (lvS !== null && isFinite(lvS)) ? {{ y: yO(lvS), bg: obvSmaCol, txt: fmtCompact(lvS) }} : null,
+          ], pTop + 4, pBot - 2, 12);
+          for (let k = 0; k < op.length; k++) {{
+            parts.push('<rect x="' + (leftPad + plotW + 1) + '" y="' + (op[k].adjY - 6).toFixed(1) + '" width="' + (axW - 3) + '" height="12" rx="2" fill="' + op[k].bg + '"/>');
+            parts.push('<text x="' + (leftPad + plotW + axW / 2) + '" y="' + (op[k].adjY + 3).toFixed(1) + '" font-size="8.0" font-weight="700" text-anchor="middle" fill="#fff">' + esc(op[k].txt) + '</text>');
+          }}
+        }}
+      }} else if (pType === "rs") {{
+        let rMin = Infinity, rMax = -Infinity;
+        for (let i = 0; i < n; i++) {{
+          const a = bars[i][13], b = bars[i][14];
+          if (a !== null && isFinite(a)) {{ if (a < rMin) rMin = a; if (a > rMax) rMax = a; }}
+          if (b !== null && isFinite(b)) {{ if (b < rMin) rMin = b; if (b > rMax) rMax = b; }}
+        }}
+        if (!isFinite(rMin) || rMax <= rMin) {{ rMin = 0.99; rMax = 1.01; }}
+        const rPad = (rMax - rMin) * 0.1; rMin -= rPad; rMax += rPad;
+        const yS = function(v) {{ return pTop + (rMax - v) / (rMax - rMin) * (pBot - pTop); }};
+        let d1 = "", d2 = "";
+        for (let i = 0; i < n; i++) {{
+          const a = bars[i][13], b = bars[i][14];
+          if (a !== null && isFinite(a)) d1 += (d1 ? "L" : "M") + cx(i).toFixed(1) + "," + yS(a).toFixed(1);
+          if (b !== null && isFinite(b)) d2 += (d2 ? "L" : "M") + cx(i).toFixed(1) + "," + yS(b).toFixed(1);
+        }}
+        if (d2) parts.push('<path d="' + d2 + '" fill="none" stroke="' + rsSmaCol + '" stroke-width="1.15"/>');
+        if (d1) parts.push('<path d="' + d1 + '" fill="none" stroke="' + rsCol + '" stroke-width="1.05"/>');
+        parts.push('<text x="7" y="' + (curY + 10) + '" font-size="8.7" font-weight="600" fill="' + txtMut + '">RS / NIFTY (50) <tspan fill="' + rsCol + '" font-weight="700">' + fmtRs(c.rs) + '</tspan> <tspan fill="' + rsSmaCol + '" font-weight="700">' + fmtRs(c.rs50) + '</tspan></text>');
+        const sp = placePills([
+          {{ y: yS(c.rs), bg: rsCol, txt: fmtRs(c.rs) }},
+          {{ y: yS(c.rs50), bg: rsSmaCol, txt: fmtRs(c.rs50) }},
+        ], pTop + 4, pBot - 2, 12);
+        for (let k = 0; k < sp.length; k++) {{
+          parts.push('<rect x="' + (leftPad + plotW + 1) + '" y="' + (sp[k].adjY - 6).toFixed(1) + '" width="' + (axW - 3) + '" height="12" rx="2" fill="' + sp[k].bg + '"/>');
+          parts.push('<text x="' + (leftPad + plotW + axW / 2) + '" y="' + (sp[k].adjY + 3).toFixed(1) + '" font-size="8.2" font-weight="700" text-anchor="middle" fill="#fff">' + esc(sp[k].txt) + '</text>');
+        }}
+      }}
+      curY += lpH + gapH;
+    }}
+
+    parts.push('<line x1="0" y1="' + xBase + '" x2="' + pw + '" y2="' + xBase + '" stroke="' + divCol + '" stroke-width="0.9"/>');
+    parts.push('</svg>');
+    const miniHtml = (HC.showMiniTbl && showOverlay) ? renderMiniTable(info, axW, hdrH) : "";
+    return '<div class="hc-panel" style="width:' + pw + 'px;height:' + svgH + 'px;">' + parts.join("") + miniHtml + '</div>';
+  }}
+
   function renderPopup(rid, x, y) {{
     const d = DATA[rid];
+    const ch = CHARTS[rid];
+    if (HC.chartMode && ch && (ch.s || ch.h)) {{
+      popup.classList.add("hc-mode");
+      const vw = window.innerWidth;
+      if (HC.doubleChart) {{
+        const pw = Math.max(220, Math.min(HC.chartW, Math.floor((vw - 32) / 2)));
+        const hMsg = 'HTF (' + HTF_TF + ') candles not loaded. Tick "Preload HTF" in sidebar.';
+        popup.innerHTML = '<div class="hc-row">' +
+          renderChartPanel(ch.s, d, pw, false, "Scan TF (" + SCAN_TF + ") candles not loaded.") +
+          renderChartPanel(ch.h, d, pw, true, hMsg) +
+          '</div>';
+      }} else {{
+        const pw = Math.max(220, Math.min(HC.chartW, vw - 24));
+        popup.innerHTML = renderChartPanel(ch.s || ch.h, d, pw, true, "No candle data");
+      }}
+      popup.style.display = "block";
+      movePopup(x, y);
+      return;
+    }}
+    popup.classList.remove("hc-mode");
     if (!d) return;
     const htfNote = d.htfOk ? "" : '<div class="vt-note">Tick "Preload HTF" in sidebar to show HTF values here</div>';
     popup.innerHTML =
@@ -1661,10 +2256,11 @@ def _render_styled_table(
     const ph = popup.offsetHeight || 190;
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    let left = x + 16;
-    let top = y + 14;
-    if (left + pw > vw - 8) left = Math.max(8, x - pw - 14);
-    if (top + ph > vh - 8) top = Math.max(8, y - ph - 12);
+    let left = x + 18;
+    if (left + pw > vw - 8) left = x - pw - 14;
+    if (left < 6) left = Math.max(4, Math.min(vw - pw - 4, Math.floor((vw - pw) / 2)));
+    let top = y - Math.floor(ph * 0.35);
+    if (top + ph > vh - 6) top = vh - ph - 6;
     if (top < 6) top = 6;
     popup.style.left = left + "px";
     popup.style.top = top + "px";

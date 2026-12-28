@@ -19,8 +19,8 @@ RSI_LEVEL = 50.0
 OBV_SMA_LEN = 50
 RS_SMA_LEN = 50
 
-SCAN_TF_OPTIONS = ["5", "15", "30", "60", "D"]
-HTF_OPTIONS = ["15", "30", "60", "D"]
+SCAN_TF_OPTIONS = ["2", "3", "5", "10", "15", "30", "60", "D"]
+HTF_OPTIONS = ["2", "3", "5", "10", "15", "30", "60", "D"]
 PERIOD_OPTIONS = ["PD", "PW", "PM"]
 SORT_OPTIONS = [
     "Percentage",
@@ -540,17 +540,15 @@ def format_bo_time(ts_ms: int, ref_date_key: Tuple[int, int, int]) -> str:
 
 
 def is_recent_timestamp(ts_ms: int, scan_tf: str, ref_ms: int) -> bool:
-    """Match f_is_recent in Q-Trend.txt: 5m -> <=15 min, 15m -> <=30 min."""
+    """Match f_is_recent in Q-Trend.txt: 2m<=6m, 3m<=9m, 5m<=15m, 10m<=20m, 15m<=30m."""
     if not ts_ms or ts_ms <= 0:
         return False
     elapsed_min = (ref_ms - ts_ms) / 60000.0
     if elapsed_min < 0:
         return False
-    if scan_tf == "5":
-        return elapsed_min <= 15.0
-    if scan_tf == "15":
-        return elapsed_min <= 30.0
-    return False
+    win_map = {"2": 6.0, "3": 9.0, "5": 15.0, "10": 20.0, "15": 30.0}
+    win = win_map.get(str(scan_tf))
+    return (elapsed_min <= win) if win is not None else False
 
 
 def format_obv_value(val: float, val50: float) -> str:
@@ -1044,3 +1042,142 @@ def sort_scanner_df(df: pd.DataFrame, sort_sel: str, st_diff_mult: str = "3") ->
         return tmp.drop(columns=["_has_ts"]).reset_index(drop=True)
 
     return df.sort_values(by=["% CHG", "Symbol"], ascending=[False, True]).reset_index(drop=True)
+
+
+def build_hover_chart_data(
+    df_in: Optional[pd.DataFrame],
+    bench_ts_ns: Optional[np.ndarray],
+    bench_close: Optional[np.ndarray],
+    tf_label: str = "5",
+    max_bars: int = 65,
+    live_ltp: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    """Build compact OHLCV + Dual ST + RSI(21) + OBV(50) + RS(50) payload for SVG hover charts."""
+    if df_in is None or df_in.empty:
+        return None
+
+    o_arr = df_in["open"].to_numpy(dtype=float)
+    h_arr = df_in["high"].to_numpy(dtype=float)
+    l_arr = df_in["low"].to_numpy(dtype=float)
+    c_arr = df_in["close"].to_numpy(dtype=float)
+    v_arr = df_in["volume"].to_numpy(dtype=float) if "volume" in df_in.columns else np.zeros(len(c_arr), dtype=float)
+    ts_ser = df_in["timestamp"]
+    n = len(c_arr)
+    if n < 2:
+        return None
+
+    # Apply live LTP only when forming bar matches today's IST date during market hours
+    now_ist = datetime.now(IST)
+    last_dt = ts_ser.iloc[-1]
+    last_date = last_dt.date() if hasattr(last_dt, "date") else None
+    if (
+        live_ltp is not None
+        and live_ltp > 0
+        and _is_market_hours_ist(now_ist)
+        and last_date == now_ist.date()
+    ):
+        lp = float(live_ltp)
+        c_arr = c_arr.copy()
+        h_arr = h_arr.copy()
+        l_arr = l_arr.copy()
+        c_arr[-1] = lp
+        if lp > h_arr[-1]:
+            h_arr[-1] = lp
+        if lp < l_arr[-1]:
+            l_arr[-1] = lp
+
+    st1_val, st1_dir = compute_supertrend(h_arr, l_arr, c_arr, ST_MULT_FAST, ST_LEN)
+    st3_val, st3_dir = compute_supertrend(h_arr, l_arr, c_arr, ST_MULT_SLOW, ST_LEN)
+    rsi_arr = compute_rsi(c_arr, RSI_LEN)
+    obv_arr, obv_sma_arr, has_vol = compute_obv(c_arr, v_arr)
+
+    if bench_ts_ns is not None and bench_close is not None and len(bench_ts_ns) > 0:
+        s_ts_ns = _ts_to_epoch_ns(ts_ser)
+        idx = np.searchsorted(bench_ts_ns, s_ts_ns, side="right") - 1
+        b_c = np.full(n, np.nan, dtype=float)
+        valid = idx >= 0
+        if np.any(valid):
+            b_c[valid] = bench_close[idx[valid]]
+        rs_arr = np.where((~np.isnan(b_c)) & (b_c != 0), c_arr / b_c, 1.0)
+    else:
+        rs_arr = np.ones(n, dtype=float)
+    rs_sma_arr = compute_sma(rs_arr, RS_SMA_LEN)
+
+    start = max(0, n - int(max_bars))
+    ts_slice = ts_ser.iloc[start:].tolist()
+    prev_day = None
+    if start > 0:
+        p_dt = ts_ser.iloc[start - 1]
+        prev_day = (p_dt.year, p_dt.month, p_dt.day)
+
+    def _r(val: float, dec: int = 2):
+        return None if (val is None or np.isnan(val)) else round(float(val), dec)
+
+    is_daily = str(tf_label) == "D"
+    bars: List[list] = []
+    for k, dt in enumerate(ts_slice):
+        i = start + k
+        d_key = (dt.year, dt.month, dt.day)
+        is_new_day = prev_day is not None and d_key != prev_day
+        prev_day = d_key
+        if is_daily:
+            t_lbl = dt.strftime("%d %b")
+            day_lbl = dt.strftime("%b") if (k > 0 and dt.day <= 7 and ts_slice[k - 1].month != dt.month) else ""
+        else:
+            t_lbl = dt.strftime("%H:%M")
+            day_lbl = str(dt.day) if is_new_day else ""
+
+        bars.append([
+            t_lbl,
+            day_lbl,
+            round(float(o_arr[i]), 2),
+            round(float(h_arr[i]), 2),
+            round(float(l_arr[i]), 2),
+            round(float(c_arr[i]), 2),
+            _r(st1_val[i], 2),
+            int(st1_dir[i]),
+            _r(st3_val[i], 2),
+            int(st3_dir[i]),
+            _r(rsi_arr[i], 2),
+            round(float(obv_arr[i]), 0) if has_vol else None,
+            _r(obv_sma_arr[i], 0) if has_vol else None,
+            _r(rs_arr[i], 4),
+            _r(rs_sma_arr[i], 4),
+        ])
+
+    last_st1 = _r(st1_val[-1], 2)
+    last_st3 = _r(st3_val[-1], 2)
+    last_d1 = int(st1_dir[-1])
+    last_d3 = int(st3_dir[-1])
+    last_rsi = 50.0 if np.isnan(rsi_arr[-1]) else float(rsi_arr[-1])
+    last_obv = 0.0 if np.isnan(obv_arr[-1]) else float(obv_arr[-1])
+    last_obv50 = 0.0 if np.isnan(obv_sma_arr[-1]) else float(obv_sma_arr[-1])
+    last_rs = 1.0 if np.isnan(rs_arr[-1]) else float(rs_arr[-1])
+    last_rs50 = 1.0 if np.isnan(rs_sma_arr[-1]) else float(rs_sma_arr[-1])
+
+    # Format compact OBV/SMA strings for header legend
+    def _fmt_k(v: float) -> str:
+        av = abs(v)
+        pf = "-" if v < 0 else ""
+        if av >= 1_000_000_000:
+            return f"{pf}{av/1_000_000_000:.2f}B"
+        if av >= 1_000_000:
+            return f"{pf}{av/1_000_000:.2f}M"
+        if av >= 1_000:
+            return f"{pf}{av/1_000:.2f}K"
+        return f"{pf}{av:.0f}"
+
+    return {
+        "tf": str(tf_label),
+        "hv": bool(has_vol),
+        "s1": last_st1,
+        "d1": last_d1,
+        "s3": last_st3,
+        "d3": last_d3,
+        "rsi": round(last_rsi, 2),
+        "obv_t": _fmt_k(last_obv) if has_vol else "N/A",
+        "obv50_t": _fmt_k(last_obv50) if has_vol else "—",
+        "rs": round(last_rs, 4),
+        "rs50": round(last_rs50, 4),
+        "bars": bars,
+    }
