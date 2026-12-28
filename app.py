@@ -1145,8 +1145,8 @@ def _render_styled_table(
             )
 
         for cname, dkey, rec_mask in (
-            (col_map["dx_col"], "dx_dir", is_dx_rec),
-            (col_map["tz_col"], "sig", is_tz_rec),
+            (col_map["dx_col"], "dx_dir", is_dx_rec if sf["hl_st_cr"] else None),
+            (col_map["tz_col"], "sig", None if sf["hl_st_cr"] else is_tz_rec),
             (col_map["bo_col"], "bo_dir", None),
         ):
             if cname in cols:
