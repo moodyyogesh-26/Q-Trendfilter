@@ -1076,21 +1076,24 @@ def _render_styled_table(
         n = len(data)
         cols = list(data.columns)
         styles = pd.DataFrame("", index=data.index, columns=cols)
-        recent_key = "dx_recent" if sf["hl_st_cr"] else "tzero_recent"
-        recent_ms_key = "dx_time_ms" if sf["hl_st_cr"] else "tzero_time_ms"
         fill_all = bool(sf["time_rows_filled"])
 
         now_ist = get_ist_now()
         hm_now = (now_ist.hour, now_ist.minute)
         is_live_hm = now_ist.weekday() < 5 and (9, 15) <= hm_now <= (15, 30)
-        if is_live_hm and recent_ms_key in meta_df.columns and sf["scan_tf"] in ("5", "15"):
-            window_min = 15.0 if sf["scan_tf"] == "5" else 30.0
-            now_ms = int(now_ist.timestamp() * 1000)
-            ts_arr = meta_df[recent_ms_key].to_numpy(dtype=np.int64)
-            elapsed = (now_ms - ts_arr) / 60000.0
-            is_rec = (ts_arr > 0) & (elapsed >= 0.0) & (elapsed <= window_min)
-        else:
-            is_rec = meta_df[recent_key].to_numpy(dtype=bool)
+        window_min = 15.0 if sf["scan_tf"] == "5" else 30.0
+        now_ms = int(now_ist.timestamp() * 1000)
+
+        def _calc_recent_mask(flag_key: str, ms_key: str) -> np.ndarray:
+            if is_live_hm and ms_key in meta_df.columns and sf["scan_tf"] in ("5", "15"):
+                ts_arr = meta_df[ms_key].to_numpy(dtype=np.int64)
+                elapsed = (now_ms - ts_arr) / 60000.0
+                return (ts_arr > 0) & (elapsed >= 0.0) & (elapsed <= window_min)
+            return meta_df[flag_key].to_numpy(dtype=bool)
+
+        is_dx_rec = _calc_recent_mask("dx_recent", "dx_time_ms")
+        is_tz_rec = _calc_recent_mask("tzero_recent", "tzero_time_ms")
+        is_rec = is_dx_rec if sf["hl_st_cr"] else is_tz_rec
         if np.any(is_rec):
             styles["Symbol"] = np.where(is_rec, f"background-color: {t['yellow_bg']};", "")
 
@@ -1141,22 +1144,26 @@ def _render_styled_table(
                 ),
             )
 
-        for cname, dkey in (
-            (col_map["dx_col"], "dx_dir"),
-            (col_map["tz_col"], "sig"),
-            (col_map["bo_col"], "bo_dir"),
+        for cname, dkey, rec_mask in (
+            (col_map["dx_col"], "dx_dir", is_dx_rec),
+            (col_map["tz_col"], "sig", is_tz_rec),
+            (col_map["bo_col"], "bo_dir", None),
         ):
             if cname in cols:
                 txt_nonempty = data[cname].astype(str).to_numpy() != ""
                 dir_arr = meta_df[dkey].to_numpy(dtype=int)
                 show_mask = fill_all | txt_nonempty
-                styles[cname] = np.where(
+                base_bg = np.where(
                     ~show_mask, "",
                     np.where(
                         dir_arr == 1, f"background-color: {t['green_bg']};",
                         np.where(dir_arr == -1, f"background-color: {t['red_bg']};", f"background-color: {t['gray_bg']};"),
                     ),
                 )
+                if rec_mask is not None:
+                    styles[cname] = np.where(rec_mask, f"background-color: {t['yellow_bg']};", base_bg)
+                else:
+                    styles[cname] = base_bg
         return styles
 
     def _esc(val: Any) -> str:
