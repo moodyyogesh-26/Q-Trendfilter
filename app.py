@@ -927,10 +927,9 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
             hc_width = st.slider("Chart Width (px)", min_value=220, max_value=820, value=int(sf.get("hc_width", 440)), step=20, key="qtw_hc_width")
 
         st.caption("Scrip Columns", help="TV: Tradingview Scrip · TP: Trade Point Scrip · Broker: Broker Scrip")
-        sc1, sc2, sc3 = st.columns(3)
-        chk_tv = sc1.checkbox("TV", value=bool(sf["chk_tv"]), key="qtw_tv")
-        chk_tp = sc2.checkbox("TP", value=bool(sf["chk_tp"]), key="qtw_tp")
-        chk_broker = sc3.checkbox("Broker", value=bool(sf["chk_broker"]), key="qtw_broker")
+        chk_tv = st.checkbox("TV", value=bool(sf["chk_tv"]), key="qtw_tv")
+        chk_tp = st.checkbox("TP", value=bool(sf["chk_tp"]), key="qtw_tp")
+        chk_broker = st.checkbox("Broker", value=bool(sf["chk_broker"]), key="qtw_broker")
 
         st.session_state["qt_filters"] = {
             "search": search,
