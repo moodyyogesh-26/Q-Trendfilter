@@ -28,6 +28,7 @@ SORT_OPTIONS = [
     "Price",
     "RSI",
     "OBV",
+    "Diff ST",
     "T-Zero",
     "DX-Trend",
     "BO",
@@ -448,8 +449,8 @@ def compute_vt_metrics_fast(
     c = df_in["close"].to_numpy(dtype=float)
     v = df_in["volume"].to_numpy(dtype=float) if "volume" in df_in.columns else np.zeros(len(c), dtype=float)
 
-    _, st1_dir = compute_supertrend(h, l, c, ST_MULT_FAST, ST_LEN)
-    _, st3_dir = compute_supertrend(h, l, c, ST_MULT_SLOW, ST_LEN)
+    st1_v, st1_dir = compute_supertrend(h, l, c, ST_MULT_FAST, ST_LEN)
+    st3_v, st3_dir = compute_supertrend(h, l, c, ST_MULT_SLOW, ST_LEN)
     rsi = compute_rsi(c, RSI_LEN)
     obv, obv50, has_vol = compute_obv(c, v)
 
@@ -473,11 +474,18 @@ def compute_vt_metrics_fast(
     last_obv50 = 0.0 if np.isnan(obv50[-1]) else float(obv50[-1])
     last_rs = 1.0 if np.isnan(rs[-1]) else float(rs[-1])
     last_rs50 = 1.0 if np.isnan(rs50[-1]) else float(rs50[-1])
+    st1_last = float(st1_v[-1]) if not np.isnan(st1_v[-1]) else np.nan
+    st3_last = float(st3_v[-1]) if not np.isnan(st3_v[-1]) else np.nan
+    last_c = float(c[-1]) if len(c) else np.nan
 
     return {
         "ok": True,
         "st_text": "Bull" if t1 == 1 else "Bear",
         "st_state": st_state,
+        "st1_val": round(st1_last, 2) if not np.isnan(st1_last) else np.nan,
+        "st3_val": round(st3_last, 2) if not np.isnan(st3_last) else np.nan,
+        "st1_diff_pct": round(((last_c - st1_last) / st1_last) * 100.0, 2) if (not np.isnan(st1_last) and st1_last != 0 and not np.isnan(last_c)) else np.nan,
+        "st3_diff_pct": round(((last_c - st3_last) / st3_last) * 100.0, 2) if (not np.isnan(st3_last) and st3_last != 0 and not np.isnan(last_c)) else np.nan,
         "rsi_val": round(last_rsi, 2),
         "rsi_text": f"Bull ({last_rsi:.2f})" if last_rsi > RSI_LEVEL else f"Bear ({last_rsi:.2f})",
         "rsi_bull": last_rsi > RSI_LEVEL,
@@ -664,8 +672,8 @@ def analyze_symbol_from_candles(
             l_arr[-1] = lp
 
     # Core indicators
-    _, st1_dir = compute_supertrend(h_arr, l_arr, c_arr, ST_MULT_FAST, ST_LEN)
-    _, st3_dir = compute_supertrend(h_arr, l_arr, c_arr, ST_MULT_SLOW, ST_LEN)
+    st1_val_arr, st1_dir = compute_supertrend(h_arr, l_arr, c_arr, ST_MULT_FAST, ST_LEN)
+    st3_val_arr, st3_dir = compute_supertrend(h_arr, l_arr, c_arr, ST_MULT_SLOW, ST_LEN)
     rsi_arr = compute_rsi(c_arr, RSI_LEN)
     obv_arr, obv_sma_arr, has_vol = compute_obv(c_arr, v_arr)
 
@@ -878,6 +886,18 @@ def analyze_symbol_from_candles(
     vt_last_obv = 0.0 if np.isnan(obv_arr[-1]) else float(obv_arr[-1])
     vt_last_obv50 = 0.0 if np.isnan(obv_sma_arr[-1]) else float(obv_sma_arr[-1])
     vt_last_rs = 1.0 if np.isnan(rs_arr[-1]) else float(rs_arr[-1])
+    st1_last = float(st1_val_arr[-1]) if not np.isnan(st1_val_arr[-1]) else np.nan
+    st3_last = float(st3_val_arr[-1]) if not np.isnan(st3_val_arr[-1]) else np.nan
+    st1_diff_pct = (
+        round(((float(ret_close) - st1_last) / st1_last) * 100.0, 2)
+        if (not np.isnan(st1_last) and st1_last != 0)
+        else np.nan
+    )
+    st3_diff_pct = (
+        round(((float(ret_close) - st3_last) / st3_last) * 100.0, 2)
+        if (not np.isnan(st3_last) and st3_last != 0)
+        else np.nan
+    )
 
     return {
         "Symbol": symbol,
@@ -892,6 +912,10 @@ def analyze_symbol_from_candles(
         "st_state": int(ret_st),
         "st_fast_dir": int(st1_dir[-1]),
         "st_slow_dir": int(st3_dir[-1]),
+        "st1_val": round(st1_last, 2) if not np.isnan(st1_last) else np.nan,
+        "st3_val": round(st3_last, 2) if not np.isnan(st3_last) else np.nan,
+        "st1_diff_pct": st1_diff_pct,
+        "st3_diff_pct": st3_diff_pct,
         "rs_bull": rs_last_bull,
         "vt_st_text": "Bull" if vt_t1 == 1 else "Bear",
         "vt_st_state": vt_st_state,
@@ -942,6 +966,10 @@ def analyze_symbol_from_ohlc(
         "st_state": 0,
         "st_fast_dir": 0,
         "st_slow_dir": 0,
+        "st1_val": np.nan,
+        "st3_val": np.nan,
+        "st1_diff_pct": np.nan,
+        "st3_diff_pct": np.nan,
         "rs_bull": False,
         "DX-Trend": "",
         "dx_time_ms": 0,
@@ -959,8 +987,8 @@ def analyze_symbol_from_ohlc(
     }
 
 
-def sort_scanner_df(df: pd.DataFrame, sort_sel: str) -> pd.DataFrame:
-    """Sort scanner DataFrame matching all 8 Q-Trend.txt sort modes."""
+def sort_scanner_df(df: pd.DataFrame, sort_sel: str, st_diff_mult: str = "3") -> pd.DataFrame:
+    """Sort scanner DataFrame matching all Q-Trend.txt sort modes plus Diff ST."""
     if df.empty:
         return df
 
@@ -974,6 +1002,13 @@ def sort_scanner_df(df: pd.DataFrame, sort_sel: str) -> pd.DataFrame:
         return df.sort_values(by=["RSI", "Symbol"], ascending=[False, True], na_position="last").reset_index(drop=True)
     if sort_sel == "OBV":
         return df.sort_values(by=["obv_flag", "% CHG", "Symbol"], ascending=[False, False, True]).reset_index(drop=True)
+    if sort_sel == "Diff ST":
+        d_col = "st1_diff_pct" if str(st_diff_mult) == "1" else "st3_diff_pct"
+        if d_col in df.columns:
+            tmp = df.copy()
+            tmp["_abs_st"] = tmp[d_col].abs()
+            tmp = tmp.sort_values(by=["_abs_st", "Symbol"], ascending=[True, True], na_position="last")
+            return tmp.drop(columns=["_abs_st"]).reset_index(drop=True)
     if sort_sel in ("T-Zero", "DX-Trend", "BO"):
         ms_col = {"T-Zero": "tzero_time_ms", "DX-Trend": "dx_time_ms", "BO": "bo_time_ms"}[sort_sel]
         tmp = df.copy()

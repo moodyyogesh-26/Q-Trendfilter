@@ -641,6 +641,8 @@ DEFAULT_FILTERS: Dict[str, Any] = {
     "show_pct_col": True,
     "show_rsi_col": True,
     "show_obv_col": True,
+    "show_st_diff_col": True,
+    "st_diff_mult": "3",
     "show_st_cr_col": True,
     "show_TZero": True,
     "show_bo_col": True,
@@ -851,6 +853,23 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
         c_c, c_d = st.columns(2)
         show_rsi_col = c_c.checkbox("Show RSI", value=bool(sf["show_rsi_col"]), key="qtw_rsi")
         show_obv_col = c_d.checkbox("Show OBV", value=bool(sf["show_obv_col"]), key="qtw_obv")
+        sd1, sd2 = st.columns([1.25, 0.95], vertical_alignment="center")
+        show_st_diff_col = sd1.checkbox(
+            "Show Diff ST",
+            value=bool(sf.get("show_st_diff_col", True)),
+            help="Shows % distance of LTP from ST(10,3) or ST(10,1). Green = above ST, Red = below ST.",
+            key="qtw_st_diff_chk",
+        )
+        _st_mult_opts = ["3", "1"]
+        _cur_st_mult = str(sf.get("st_diff_mult", "3"))
+        st_diff_mult = sd2.selectbox(
+            "ST Mult",
+            options=_st_mult_opts,
+            index=_st_mult_opts.index(_cur_st_mult) if _cur_st_mult in _st_mult_opts else 0,
+            format_func=lambda m: f"ST({m})",
+            label_visibility="collapsed",
+            key="qtw_st_diff_mult",
+        )
         c_e, c_f = st.columns(2)
         show_st_cr_col = c_e.checkbox("Show DX-Trend", value=bool(sf["show_st_cr_col"]), key="qtw_dx")
         show_TZero = c_f.checkbox("Show T-Zero", value=bool(sf["show_TZero"]), key="qtw_tz")
@@ -898,6 +917,8 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
             "show_pct_col": show_pct_col,
             "show_rsi_col": show_rsi_col,
             "show_obv_col": show_obv_col,
+            "show_st_diff_col": show_st_diff_col,
+            "st_diff_mult": st_diff_mult,
             "show_st_cr_col": show_st_cr_col,
             "show_TZero": show_TZero,
             "show_bo_col": show_bo_col,
@@ -963,7 +984,11 @@ def _build_display_frame(df_raw: pd.DataFrame, sf: Dict[str, Any], include_fo_co
             except ValueError:
                 pass
 
-    df = sort_scanner_df(df, sf["sort_by"])
+    st_diff_mult = str(sf.get("st_diff_mult", "3"))
+    st_diff_src = "st1_diff_pct" if st_diff_mult == "1" else "st3_diff_pct"
+    st_diff_col = f"Diff ST({st_diff_mult})"
+
+    df = sort_scanner_df(df, sf["sort_by"], st_diff_mult=st_diff_mult)
     df.index = range(1, len(df) + 1)
     df.index.name = "Sr."
 
@@ -985,6 +1010,8 @@ def _build_display_frame(df_raw: pd.DataFrame, sf: Dict[str, Any], include_fo_co
         disp["RSI"] = df["RSI"]
     if sf["show_obv_col"]:
         disp["OBV"] = df["OBV"]
+    if sf.get("show_st_diff_col", True):
+        disp[st_diff_col] = df[st_diff_src] if st_diff_src in df.columns else np.nan
     if sf["show_st_cr_col"]:
         disp[dx_col] = df["DX-Trend"]
     if sf["show_TZero"]:
@@ -999,7 +1026,7 @@ def _build_display_frame(df_raw: pd.DataFrame, sf: Dict[str, Any], include_fo_co
     if sf["chk_broker"] and "Broker Scrip" in df.columns:
         disp["Broker Scrip"] = df["Broker Scrip"]
 
-    col_map = {"dx_col": dx_col, "tz_col": tz_col, "bo_col": bo_col}
+    col_map = {"dx_col": dx_col, "tz_col": tz_col, "bo_col": bo_col, "st_diff_col": st_diff_col, "st_diff_src": st_diff_src}
     return disp, df, col_map
 
 
@@ -1100,6 +1127,18 @@ def _render_styled_table(
             styles["OBV"] = np.where(
                 ~has_v, "",
                 np.where(obv_f > 0, f"background-color: {t['green_bg']};", f"background-color: {t['red_bg']};"),
+            )
+
+        diff_cname = col_map.get("st_diff_col", "")
+        if diff_cname in cols:
+            dv = data[diff_cname].to_numpy(dtype=float)
+            valid_d = ~np.isnan(dv)
+            styles[diff_cname] = np.where(
+                ~valid_d, "",
+                np.where(
+                    dv > 0, f"background-color: {t['green_bg']};",
+                    np.where(dv < 0, f"background-color: {t['red_bg']};", ""),
+                ),
             )
 
         for cname, dkey in (
@@ -1285,14 +1324,15 @@ def _render_styled_table(
     disp_records = disp.to_dict("records")
     style_records = styles_df.to_dict("records")
     sr_indices = list(disp.index)
-    num_cols = {"LTP", "% CHG", "RSI", "StrikePrice", "Lot Size"}
+    st_diff_col_name = col_map.get("st_diff_col", "Diff ST(3)")
+    num_cols = {"LTP", "% CHG", "RSI", "StrikePrice", "Lot Size", st_diff_col_name}
 
     def _fmt_cell(col: str, val: Any) -> str:
         if val is None or (isinstance(val, float) and np.isnan(val)):
             return "—"
         if col == "LTP" or col == "RSI" or col == "StrikePrice":
             return f"{float(val):.2f}"
-        if col == "% CHG":
+        if col == "% CHG" or col == st_diff_col_name:
             return f"{float(val):+.2f}%"
         if col == "Lot Size":
             return f"{int(val)}"
@@ -1345,8 +1385,25 @@ def _render_styled_table(
         ch_rs_t = str(m_row.get("vt_rs_text", "—")) if ch_ok else "—"
         ch_rs_b = bool(m_row.get("rs_bull", False)) if ch_ok else False
 
+        diff_src_key = col_map.get("st_diff_src", "st3_diff_pct")
+        diff_lbl_txt = col_map.get("st_diff_col", "Diff ST(3)")
+        ch_diff_v = m_row.get(diff_src_key, np.nan) if ch_ok else np.nan
+        ch_diff_ok = ch_ok and ch_diff_v is not None and not (isinstance(ch_diff_v, float) and np.isnan(ch_diff_v))
+        ch_diff_t = f"{float(ch_diff_v):+.2f}%" if ch_diff_ok else "—"
+        ch_diff_bg = (green_bg if float(ch_diff_v) > 0 else (red_bg if float(ch_diff_v) < 0 else gray_bg)) if ch_diff_ok else gray_bg
+
         ht_info = _get_htf_info_fast(m_row)
         ht_ok = bool(ht_info.get("ok", False))
+        ht_st_key = "st1_val" if diff_src_key == "st1_diff_pct" else "st3_val"
+        ht_st_val = ht_info.get(ht_st_key, np.nan) if ht_ok else np.nan
+        if ht_ok and ltp_ok and ht_st_val is not None and not (isinstance(ht_st_val, float) and np.isnan(ht_st_val)) and float(ht_st_val) != 0:
+            ht_diff_v = round(((float(ltp_v) - float(ht_st_val)) / float(ht_st_val)) * 100.0, 2)
+        else:
+            ht_diff_v = ht_info.get(diff_src_key, np.nan) if ht_ok else np.nan
+        ht_diff_ok = ht_ok and ht_diff_v is not None and not (isinstance(ht_diff_v, float) and np.isnan(ht_diff_v))
+        ht_diff_t = f"{float(ht_diff_v):+.2f}%" if ht_diff_ok else "—"
+        ht_diff_bg = (green_bg if float(ht_diff_v) > 0 else (red_bg if float(ht_diff_v) < 0 else gray_bg)) if ht_diff_ok else gray_bg
+
         hover_payload[row_id] = {
             "name": disp_name,
             "ltp": ltp_str,
@@ -1354,11 +1411,13 @@ def _render_styled_table(
             "pctColor": pct_col,
             "chartOk": ch_ok,
             "htfOk": ht_ok,
+            "diffLabel": diff_lbl_txt,
             "ch": {
                 "st": ch_st_t, "stBg": (green_bg if ch_st_s == 1 else (red_bg if ch_st_s == -1 else gray_bg)) if ch_ok else gray_bg,
                 "rsi": ch_rsi_t, "rsiBg": (green_bg if ch_rsi_b else red_bg) if ch_ok else gray_bg,
                 "obv": ch_obv_t, "obvBg": (green_bg if ch_obv_b else red_bg) if ch_ok else gray_bg,
                 "rs": ch_rs_t, "rsBg": (green_bg if ch_rs_b else red_bg) if ch_ok else gray_bg,
+                "diff": ch_diff_t, "diffBg": ch_diff_bg,
             },
             "ht": {
                 "st": str(ht_info.get("st_text", "—")) if ht_ok else "—",
@@ -1369,6 +1428,7 @@ def _render_styled_table(
                 "obvBg": (green_bg if ht_info.get("obv_bull") else red_bg) if ht_ok else gray_bg,
                 "rs": str(ht_info.get("rs_text", "—")) if ht_ok else "—",
                 "rsBg": (green_bg if ht_info.get("rs_bull") else red_bg) if ht_ok else gray_bg,
+                "diff": ht_diff_t, "diffBg": ht_diff_bg,
             },
         }
 
@@ -1452,9 +1512,34 @@ def _render_styled_table(
     font-size: 12.5px;
     white-space: nowrap;
     height: 31px;
+    cursor: default;
+    user-select: none;
+    -webkit-user-select: none;
   }}
   table.qt tbody tr:last-child td {{ border-bottom: none; }}
   table.qt tbody tr:hover td {{ box-shadow: inset 0 0 0 9999px {row_hover}; }}
+  table.qt tbody td.cell-sel {{
+    box-shadow: inset 0 0 0 9999px {"rgba(56, 189, 248, 0.24)" if is_dark else "rgba(37, 99, 235, 0.16)"} !important;
+  }}
+  table.qt tbody td.cell-anchor {{
+    outline: 2px solid {"#38bdf8" if is_dark else "#2563eb"};
+    outline-offset: -2px;
+  }}
+  #copy-toast {{
+    position: fixed;
+    bottom: 12px;
+    right: 14px;
+    z-index: 10000;
+    display: none;
+    background: {"#0ea5e9" if is_dark else "#1d4ed8"};
+    color: #ffffff;
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 5px 10px;
+    border-radius: 6px;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
+    pointer-events: none;
+  }}
   table.qt tbody td.td-sr {{ opacity: 0.6; font-size: 11.5px; width: 36px; font-variant-numeric: tabular-nums; }}
   table.qt tbody td.td-num {{ text-align: right; font-variant-numeric: tabular-nums; }}
   table.qt tbody td.td-sym {{ text-align: left; cursor: pointer; }}
@@ -1517,6 +1602,7 @@ def _render_styled_table(
   </table>
 </div>
 <div id="vt-popup"></div>
+<div id="copy-toast"></div>
 <script>
 (function() {{
   const DATA = {payload_json};
@@ -1548,6 +1634,7 @@ def _render_styled_table(
           '<tr><td class="vt-m">RSI</td><td style="background:' + d.ch.rsiBg + ';">' + esc(d.ch.rsi) + '</td><td style="background:' + d.ht.rsiBg + ';">' + esc(d.ht.rsi) + '</td></tr>' +
           '<tr><td class="vt-m">OBV vs SMA</td><td style="background:' + d.ch.obvBg + ';">' + esc(d.ch.obv) + '</td><td style="background:' + d.ht.obvBg + ';">' + esc(d.ht.obv) + '</td></tr>' +
           '<tr><td class="vt-m">RS / NIFTY</td><td style="background:' + d.ch.rsBg + ';">' + esc(d.ch.rs) + '</td><td style="background:' + d.ht.rsBg + ';">' + esc(d.ht.rs) + '</td></tr>' +
+          '<tr><td class="vt-m">' + esc(d.diffLabel || "Diff ST(3)") + '</td><td style="background:' + d.ch.diffBg + ';">' + esc(d.ch.diff) + '</td><td style="background:' + d.ht.diffBg + ';">' + esc(d.ht.diff) + '</td></tr>' +
         '</tbody>' +
       '</table>' + htfNote;
     popup.style.display = "block";
@@ -1584,10 +1671,164 @@ def _render_styled_table(
     if (!td.contains(e.relatedTarget)) popup.style.display = "none";
   }});
 
+  // Spreadsheet-style Click / Shift+Click / Drag cell & column selection + Ctrl+C copy
+  const toast = document.getElementById("copy-toast");
+  let anchorPos = null;
+  let focusPos = null;
+  let isDragging = false;
+  let toastTimer = null;
+
+  function showToast(msg) {{
+    toast.textContent = msg;
+    toast.style.display = "block";
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function() {{ toast.style.display = "none"; }}, 1200);
+  }}
+
+  function getCellPos(td) {{
+    if (!td || !td.parentElement) return null;
+    const rows = Array.from(tbody.querySelectorAll("tr"));
+    const r = rows.indexOf(td.parentElement);
+    const c = td.cellIndex;
+    if (r < 0 || c < 0) return null;
+    return {{ r: r, c: c }};
+  }}
+
+  function clearSelection() {{
+    tbody.querySelectorAll("td.cell-sel, td.cell-anchor").forEach(function(el) {{
+      el.classList.remove("cell-sel", "cell-anchor");
+    }});
+    anchorPos = null;
+    focusPos = null;
+  }}
+
+  function applySelection() {{
+    tbody.querySelectorAll("td.cell-sel, td.cell-anchor").forEach(function(el) {{
+      el.classList.remove("cell-sel", "cell-anchor");
+    }});
+    if (!anchorPos || !focusPos) return;
+    const r1 = Math.min(anchorPos.r, focusPos.r);
+    const r2 = Math.max(anchorPos.r, focusPos.r);
+    const c1 = Math.min(anchorPos.c, focusPos.c);
+    const c2 = Math.max(anchorPos.c, focusPos.c);
+    const rows = tbody.querySelectorAll("tr");
+    for (let r = r1; r <= r2; r++) {{
+      const tr = rows[r];
+      if (!tr) continue;
+      for (let c = c1; c <= c2; c++) {{
+        const cell = tr.children[c];
+        if (!cell) continue;
+        cell.classList.add("cell-sel");
+        if (r === anchorPos.r && c === anchorPos.c) cell.classList.add("cell-anchor");
+      }}
+    }}
+  }}
+
+  function getSelectedText() {{
+    if (!anchorPos || !focusPos) return {{ text: "", count: 0 }};
+    const r1 = Math.min(anchorPos.r, focusPos.r);
+    const r2 = Math.max(anchorPos.r, focusPos.r);
+    const c1 = Math.min(anchorPos.c, focusPos.c);
+    const c2 = Math.max(anchorPos.c, focusPos.c);
+    const rows = tbody.querySelectorAll("tr");
+    const lines = [];
+    let count = 0;
+    for (let r = r1; r <= r2; r++) {{
+      const tr = rows[r];
+      if (!tr) continue;
+      const vals = [];
+      for (let c = c1; c <= c2; c++) {{
+        const cell = tr.children[c];
+        if (!cell) continue;
+        vals.push(cell.textContent.trim());
+        count++;
+      }}
+      lines.push(vals.join("\\t"));
+    }}
+    return {{ text: lines.join("\\n"), count: count }};
+  }}
+
+  function copySelectedToClipboard(ev) {{
+    const res = getSelectedText();
+    if (!res.count) return;
+    if (ev && ev.clipboardData) {{
+      ev.preventDefault();
+      ev.clipboardData.setData("text/plain", res.text);
+      showToast("Copied " + res.count + (res.count === 1 ? " cell" : " cells"));
+      return;
+    }}
+    // Fallback for keydown inside sandboxed iframe
+    const ta = document.createElement("textarea");
+    ta.value = res.text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    ta.style.top = "0";
+    ta.style.left = "0";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    let ok = false;
+    try {{ ok = document.execCommand("copy"); }} catch (_) {{ ok = false; }}
+    document.body.removeChild(ta);
+    if (!ok && navigator.clipboard && navigator.clipboard.writeText) {{
+      navigator.clipboard.writeText(res.text).then(function() {{
+        showToast("Copied " + res.count + (res.count === 1 ? " cell" : " cells"));
+      }}).catch(function() {{}});
+    }} else if (ok) {{
+      showToast("Copied " + res.count + (res.count === 1 ? " cell" : " cells"));
+    }}
+  }}
+
+  tbody.addEventListener("mousedown", function(e) {{
+    if (e.button !== 0) return;
+    const td = e.target.closest("td");
+    if (!td) return;
+    const pos = getCellPos(td);
+    if (!pos) return;
+    e.preventDefault();
+    window.focus();
+    if (e.shiftKey && anchorPos) {{
+      focusPos = pos;
+    }} else {{
+      anchorPos = pos;
+      focusPos = pos;
+      isDragging = true;
+    }}
+    applySelection();
+  }});
+
+  tbody.addEventListener("mouseenter", function(e) {{
+    if (!isDragging || !anchorPos) return;
+    const td = e.target.closest("td");
+    if (!td) return;
+    const pos = getCellPos(td);
+    if (!pos) return;
+    focusPos = pos;
+    applySelection();
+  }}, true);
+
+  document.addEventListener("mouseup", function() {{ isDragging = false; }});
+
+  document.addEventListener("keydown", function(e) {{
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c") {{
+      if (anchorPos && focusPos) {{
+        e.preventDefault();
+        copySelectedToClipboard(null);
+      }}
+    }} else if (e.key === "Escape") {{
+      clearSelection();
+    }}
+  }});
+
+  document.addEventListener("copy", function(e) {{
+    if (anchorPos && focusPos) copySelectedToClipboard(e);
+  }});
+
   // Client-side column sorting (instant, no server rerun)
   let sortCol = -1, sortAsc = false;
   tbl.querySelectorAll("thead th").forEach(function(th) {{
     th.addEventListener("click", function() {{
+      clearSelection();
       const col = parseInt(th.getAttribute("data-col"), 10);
       const isNum = th.getAttribute("data-type") === "num";
       if (sortCol === col) sortAsc = !sortAsc;
