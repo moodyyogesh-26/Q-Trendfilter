@@ -746,14 +746,20 @@ def render_filter_sidebar(show_options_controls: bool = False, active_segment: s
             key="qtw_search",
         )
 
+        seg_p = active_segment if active_segment in ("fo", "eq", "he") else "fo"
+        is_he = (seg_p == "he")
+
         if show_options_controls:
-            layout_opts = ["↔️ Split", "📈 CE Max", "📉 PE Max"]
-            layout_view = st.radio(
-                "Layout",
-                options=layout_opts,
-                index=layout_opts.index(sf["layout"]) if sf.get("layout") in layout_opts else 0,
-                key="qtw_layout",
-            )
+            if not is_he:
+                layout_opts = ["↔️ Split", "📈 CE Max", "📉 PE Max"]
+                layout_view = st.radio(
+                    "Layout",
+                    options=layout_opts,
+                    index=layout_opts.index(sf["layout"]) if sf.get("layout") in layout_opts else 0,
+                    key="qtw_layout",
+                )
+            else:
+                layout_view = sf.get("layout", "↔️ Split")
             st.caption("Options Filters")
             om1, om2 = st.columns(2)
             min_strike = om1.text_input("Min Strike", value=str(sf.get("min_strike", "1000")), key="qtw_min_strike")
@@ -769,8 +775,10 @@ def render_filter_sidebar(show_options_controls: bool = False, active_segment: s
             if st.session_state.get("qtw_use_group"):
                 st.session_state["_fo_scope_choice"] = "Selected Group"
                 st.session_state["_spot_scope_choice"] = "Selected Group"
+                st.session_state["_he_scope_choice"] = "Selected Group"
                 st.session_state["fo_scope_radio_grp"] = "Selected Group"
                 st.session_state["spot_scope_radio_grp"] = "Selected Group"
+                st.session_state["he_scope_radio_grp"] = "Selected Group"
 
         use_stock_group = st.checkbox(
             "Stock Group",
@@ -790,6 +798,7 @@ def render_filter_sidebar(show_options_controls: bool = False, active_segment: s
             )
         else:
             group_sel = sf.get("group_sel", "High Alpha 1")
+
         if not show_options_controls:
             lt1, lt2 = st.columns([1.25, 0.95], vertical_alignment="center")
             use_ltp_flt = lt1.checkbox("LTP Abv", value=bool(sf["use_ltp_flt"]), key="qtw_flt_ltp")
@@ -805,169 +814,228 @@ def render_filter_sidebar(show_options_controls: bool = False, active_segment: s
         else:
             use_ltp_flt = bool(sf["use_ltp_flt"])
             ltp_flt_val = float(sf["ltp_flt_val"])
-        ht1, ht2 = st.columns([1.25, 0.95], vertical_alignment="center")
-        preload_htf = ht1.checkbox(
-            "Preload HTF",
-            value=bool(sf.get("preload_htf", False)),
-            help="Loads HTF candles for all visible rows so hovering any Symbol shows both Chart TF & HTF instantly (resampled in RAM for 15/30/60, disk-cached for D).",
-            key="qtw_preload_htf",
-        )
-        htf_tf = ht2.selectbox(
-            "HTF",
-            options=HTF_OPTIONS,
-            index=HTF_OPTIONS.index(sf["htf_tf"]) if sf["htf_tf"] in HTF_OPTIONS else HTF_OPTIONS.index("15"),
-            help="Higher Timeframe shown in the hover Q-Trend Value Table & Double Chart.",
-            label_visibility="collapsed",
-            key="qtw_htf",
-        )
-        c1, c2 = st.columns(2)
-        scan_tf = c1.selectbox(
-            "Scan TF",
-            options=SCAN_TF_OPTIONS,
-            index=SCAN_TF_OPTIONS.index(sf["scan_tf"]) if sf["scan_tf"] in SCAN_TF_OPTIONS else SCAN_TF_OPTIONS.index("5"),
-            key="qtw_tf",
-        )
-        sort_by = c2.selectbox(
-            "Sort By",
-            options=SORT_OPTIONS,
-            index=SORT_OPTIONS.index(sf["sort_by"]) if sf["sort_by"] in SORT_OPTIONS else 0,
-            key="qtw_sort",
-        )
-        b1, b2 = st.columns(2)
-        bo_period = b1.selectbox(
-            "BO High/Low",
-            options=PERIOD_OPTIONS,
-            index=PERIOD_OPTIONS.index(sf["bo_period"]) if sf["bo_period"] in PERIOD_OPTIONS else 0,
-            key="qtw_bo_p",
-        )
-        bo_candle_size = b2.number_input(
-            "BO Body (%)",
-            min_value=0.0, max_value=20.0, value=float(sf["bo_candle_size"]),
-            step=0.05, format="%.2f",
-            key="qtw_bo_sz",
-        )
-        bd1, bd2 = st.columns(2)
-        cr_back_days = bd1.number_input(
-            "T-Zero Back",
-            min_value=0, max_value=28, value=int(sf["cr_back_days"]),
-            step=1,
-            help="Previous trading days for T-Zero column (0 = Today).",
-            key="qtw_tz_bd",
-        )
-        st_cr_back_days = bd2.number_input(
-            "DX-Trend Back",
-            min_value=0, max_value=28, value=int(sf["st_cr_back_days"]),
-            step=1,
-            help="Previous trading days for DX-Trend column (0 = Today).",
-            key="qtw_dx_bd",
-        )
 
-        st.markdown("---")
-        st.caption("Filter Settings")
-        dx_both_st_cross = st.checkbox(
-            "DX-Trend: ST Cross Mode",
-            value=bool(sf.get("dx_both_st_cross", True)),
-            help="ON = ST(10,1) crossing ST(10,3) line crossover. OFF = Price crossing ST(10,3) flip.",
-            key="qtw_dx_cross_mode",
-        )
-        use_st_flt = st.checkbox(
-            "Show Only +/- Both ST",
-            value=bool(sf["use_st_flt"]),
-            help="Only show symbols where price is above both Supertrends or below both Supertrends.",
-            key="qtw_st_flt",
-        )
-        hl_st_cr = st.checkbox(
-            "Recent Time Highlight (DX-Trend)",
-            value=bool(sf["hl_st_cr"]),
-            help="ON = Yellow highlight recent DX-Trend time; OFF = T-Zero time (2m ≤ 6m, 3m ≤ 9m, 5m ≤ 15m, 10m ≤ 20m, 15m ≤ 30m).",
-            key="qtw_hl_dx",
-        )
-
-        use_rsi_flt = st.checkbox(
-            "RSI B/w (Purple Highlight)",
-            value=bool(sf["use_rsi_flt"]),
-            key="qtw_use_rsi",
-        )
-        r1, r2 = st.columns(2)
-        rsi_min = r1.number_input("RSI Min", value=float(sf["rsi_min"]), step=1.0, key="qtw_rsi_min")
-        rsi_max = r2.number_input("RSI Max", value=float(sf["rsi_max"]), step=1.0, key="qtw_rsi_max")
-
-        use_time_flt = st.checkbox(
-            "T-Zero Time Range (HHMM)",
-            value=bool(sf["use_time_flt"]),
-            key="qtw_use_time",
-        )
-        tm1, tm2 = st.columns(2)
-        time_start = tm1.number_input("Start", min_value=0, max_value=2359, value=int(sf["time_start"]), step=5, key="qtw_t_start")
-        time_end = tm2.number_input("End", min_value=0, max_value=2359, value=int(sf["time_end"]), step=5, key="qtw_t_end")
-
-        st.markdown("---")
-        st.caption("Table Display")
-        if not show_options_controls:
-            d1, d2 = st.columns(2)
-            show_stock_tb = d1.checkbox("Stocks Table", value=bool(sf["show_stock_tb"]), key="qtw_tb_stock")
-            show_idx_tb = d2.checkbox("Indices Table", value=bool(sf["show_idx_tb"]), key="qtw_tb_idx")
-        else:
-            show_stock_tb = bool(sf["show_stock_tb"])
-            show_idx_tb = bool(sf["show_idx_tb"])
-        show_vt = False
-
-        c_a, c_b = st.columns(2)
-        show_ltp = c_a.checkbox("Show LTP", value=bool(sf["show_ltp"]), key="qtw_ltp")
-        show_pct_col = c_b.checkbox("Show % CHG", value=bool(sf["show_pct_col"]), key="qtw_pct")
-        c_c, c_d = st.columns(2)
-        show_rsi_col = c_c.checkbox("Show RSI", value=bool(sf["show_rsi_col"]), key="qtw_rsi")
-        show_obv_col = c_d.checkbox("Show OBV", value=bool(sf["show_obv_col"]), key="qtw_obv")
-        sd1, sd2 = st.columns([1.25, 0.95], vertical_alignment="center")
-        show_st_diff_col = sd1.checkbox(
-            "Show Diff ST",
-            value=bool(sf.get("show_st_diff_col", True)),
-            help="Shows % distance of LTP from ST(10,3) or ST(10,1). Green = above ST, Red = below ST.",
-            key="qtw_st_diff_chk",
-        )
-        _st_mult_opts = ["3", "1"]
-        _cur_st_mult = str(sf.get("st_diff_mult", "3"))
-        st_diff_mult = sd2.selectbox(
-            "ST Mult",
-            options=_st_mult_opts,
-            index=_st_mult_opts.index(_cur_st_mult) if _cur_st_mult in _st_mult_opts else 0,
-            format_func=lambda m: f"ST({m})",
-            label_visibility="collapsed",
-            key="qtw_st_diff_mult",
-        )
-        c_e, c_f = st.columns(2)
-        show_st_cr_col = c_e.checkbox("Show DX-Trend", value=bool(sf["show_st_cr_col"]), key="qtw_dx")
-        show_TZero = c_f.checkbox("Show T-Zero", value=bool(sf["show_TZero"]), key="qtw_tz")
-        c_g, c_h = st.columns(2)
-        show_bo_col = c_g.checkbox("Show BO", value=bool(sf["show_bo_col"]), key="qtw_bo")
-        time_rows_filled = c_h.checkbox(
-            "Fill Time Bg",
-            value=bool(sf["time_rows_filled"]),
-            help="ON = Color all rows in DX-Trend / T-Zero / BO columns; OFF = Only rows with visible timestamp.",
-            key="qtw_fill",
-        )
-
-        hc_chart_mode = st.checkbox(
-            "Chart Hover Mode",
-            value=bool(sf.get("hc_chart_mode", True)),
-            help="ON = TradingView-style candlestick chart hover on Symbol. OFF = compact Metric hover card.",
-            key="qtw_hc_mode",
-        )
-        with st.expander("Hover Chart Settings", expanded=False):
-            hc_double_chart = st.checkbox(
-                "Double Chart (Scan TF | HTF)",
-                value=bool(sf.get("hc_double_chart", False)),
-                help="Show Scan TF and HTF charts side by side on Symbol hover. (15/30/60 resample instantly in RAM; D uses Preload HTF.)",
-                key="qtw_hc_double",
+        if not is_he:
+            ht1, ht2 = st.columns([1.25, 0.95], vertical_alignment="center")
+            preload_htf = ht1.checkbox(
+                "Preload HTF",
+                value=bool(sf.get("preload_htf", False)),
+                help="Loads HTF candles for all visible rows so hovering any Symbol shows both Chart TF & HTF instantly (resampled in RAM for 15/30/60, disk-cached for D).",
+                key="qtw_preload_htf",
             )
+            htf_tf = ht2.selectbox(
+                "HTF",
+                options=HTF_OPTIONS,
+                index=HTF_OPTIONS.index(sf["htf_tf"]) if sf["htf_tf"] in HTF_OPTIONS else HTF_OPTIONS.index("15"),
+                help="Higher Timeframe shown in the hover Q-Trend Value Table & Double Chart.",
+                label_visibility="collapsed",
+                key="qtw_htf",
+            )
+            c1, c2 = st.columns(2)
+            scan_tf = c1.selectbox(
+                "Scan TF",
+                options=SCAN_TF_OPTIONS,
+                index=SCAN_TF_OPTIONS.index(sf["scan_tf"]) if sf["scan_tf"] in SCAN_TF_OPTIONS else SCAN_TF_OPTIONS.index("5"),
+                key="qtw_tf",
+            )
+            sort_by = c2.selectbox(
+                "Sort By",
+                options=SORT_OPTIONS,
+                index=SORT_OPTIONS.index(sf["sort_by"]) if sf["sort_by"] in SORT_OPTIONS else 0,
+                key="qtw_sort",
+            )
+            b1, b2 = st.columns(2)
+            bo_period = b1.selectbox(
+                "BO High/Low",
+                options=PERIOD_OPTIONS,
+                index=PERIOD_OPTIONS.index(sf["bo_period"]) if sf["bo_period"] in PERIOD_OPTIONS else 0,
+                key="qtw_bo_p",
+            )
+            bo_candle_size = b2.number_input(
+                "BO Body (%)",
+                min_value=0.0, max_value=20.0, value=float(sf["bo_candle_size"]),
+                step=0.05, format="%.2f",
+                key="qtw_bo_sz",
+            )
+            bd1, bd2 = st.columns(2)
+            cr_back_days = bd1.number_input(
+                "T-Zero Back",
+                min_value=0, max_value=28, value=int(sf["cr_back_days"]),
+                step=1,
+                help="Previous trading days for T-Zero column (0 = Today).",
+                key="qtw_tz_bd",
+            )
+            st_cr_back_days = bd2.number_input(
+                "DX-Trend Back",
+                min_value=0, max_value=28, value=int(sf["st_cr_back_days"]),
+                step=1,
+                help="Previous trading days for DX-Trend column (0 = Today).",
+                key="qtw_dx_bd",
+            )
+
+            st.markdown("---")
+            st.caption("Filter Settings")
+            dx_both_st_cross = st.checkbox(
+                "DX-Trend: ST Cross Mode",
+                value=bool(sf.get("dx_both_st_cross", True)),
+                help="ON = ST(10,1) crossing ST(10,3) line crossover. OFF = Price crossing ST(10,3) flip.",
+                key="qtw_dx_cross_mode",
+            )
+            use_st_flt = st.checkbox(
+                "Show Only +/- Both ST",
+                value=bool(sf["use_st_flt"]),
+                help="Only show symbols where price is above both Supertrends or below both Supertrends.",
+                key="qtw_st_flt",
+            )
+            hl_st_cr = st.checkbox(
+                "Recent Time Highlight (DX-Trend)",
+                value=bool(sf["hl_st_cr"]),
+                help="ON = Yellow highlight recent DX-Trend time; OFF = T-Zero time (2m ≤ 6m, 3m ≤ 9m, 5m ≤ 15m, 10m ≤ 20m, 15m ≤ 30m).",
+                key="qtw_hl_dx",
+            )
+
+            use_rsi_flt = st.checkbox(
+                "RSI B/w (Purple Highlight)",
+                value=bool(sf["use_rsi_flt"]),
+                key="qtw_use_rsi",
+            )
+            r1, r2 = st.columns(2)
+            rsi_min = r1.number_input("RSI Min", value=float(sf["rsi_min"]), step=1.0, key="qtw_rsi_min")
+            rsi_max = r2.number_input("RSI Max", value=float(sf["rsi_max"]), step=1.0, key="qtw_rsi_max")
+
+            use_time_flt = st.checkbox(
+                "T-Zero Time Range (HHMM)",
+                value=bool(sf["use_time_flt"]),
+                key="qtw_use_time",
+            )
+            tm1, tm2 = st.columns(2)
+            time_start = tm1.number_input("Start", min_value=0, max_value=2359, value=int(sf["time_start"]), step=5, key="qtw_t_start")
+            time_end = tm2.number_input("End", min_value=0, max_value=2359, value=int(sf["time_end"]), step=5, key="qtw_t_end")
+
+            st.markdown("---")
+            st.caption("Table Display")
+            if not show_options_controls:
+                d1, d2 = st.columns(2)
+                show_stock_tb = d1.checkbox("Stocks Table", value=bool(sf["show_stock_tb"]), key="qtw_tb_stock")
+                show_idx_tb = d2.checkbox("Indices Table", value=bool(sf["show_idx_tb"]), key="qtw_tb_idx")
+            else:
+                show_stock_tb = bool(sf["show_stock_tb"])
+                show_idx_tb = bool(sf["show_idx_tb"])
+            show_vt = False
+
+            c_a, c_b = st.columns(2)
+            show_ltp = c_a.checkbox("Show LTP", value=bool(sf["show_ltp"]), key="qtw_ltp")
+            show_pct_col = c_b.checkbox("Show % CHG", value=bool(sf["show_pct_col"]), key="qtw_pct")
+            c_c, c_d = st.columns(2)
+            show_rsi_col = c_c.checkbox("Show RSI", value=bool(sf["show_rsi_col"]), key="qtw_rsi")
+            show_obv_col = c_d.checkbox("Show OBV", value=bool(sf["show_obv_col"]), key="qtw_obv")
+            sd1, sd2 = st.columns([1.25, 0.95], vertical_alignment="center")
+            show_st_diff_col = sd1.checkbox(
+                "Show Diff ST",
+                value=bool(sf.get("show_st_diff_col", True)),
+                help="Shows % distance of LTP from ST(10,3) or ST(10,1). Green = above ST, Red = below ST.",
+                key="qtw_st_diff_chk",
+            )
+            _st_mult_opts = ["3", "1"]
+            _cur_st_mult = str(sf.get("st_diff_mult", "3"))
+            st_diff_mult = sd2.selectbox(
+                "ST Mult",
+                options=_st_mult_opts,
+                index=_st_mult_opts.index(_cur_st_mult) if _cur_st_mult in _st_mult_opts else 0,
+                format_func=lambda m: f"ST({m})",
+                label_visibility="collapsed",
+                key="qtw_st_diff_mult",
+            )
+            c_e, c_f = st.columns(2)
+            show_st_cr_col = c_e.checkbox("Show DX-Trend", value=bool(sf["show_st_cr_col"]), key="qtw_dx")
+            show_TZero = c_f.checkbox("Show T-Zero", value=bool(sf["show_TZero"]), key="qtw_tz")
+            c_g, c_h = st.columns(2)
+            show_bo_col = c_g.checkbox("Show BO", value=bool(sf["show_bo_col"]), key="qtw_bo")
+            time_rows_filled = c_h.checkbox(
+                "Fill Time Bg",
+                value=bool(sf["time_rows_filled"]),
+                help="ON = Color all rows in DX-Trend / T-Zero / BO columns; OFF = Only rows with visible timestamp.",
+                key="qtw_fill",
+            )
+
+            hc_chart_mode = st.checkbox(
+                "Chart Hover Mode",
+                value=bool(sf.get("hc_chart_mode", True)),
+                help="ON = TradingView-style candlestick chart hover on Symbol. OFF = compact Metric hover card.",
+                key="qtw_hc_mode",
+            )
+        else:
+            # HawkEye: show ONLY controls that actively apply to HawkEye; preserve all hidden settings untouched
+            hc1, hc2 = st.columns(2)
+            scan_tf = hc1.selectbox(
+                "Scan TF",
+                options=SCAN_TF_OPTIONS,
+                index=SCAN_TF_OPTIONS.index(sf["scan_tf"]) if sf["scan_tf"] in SCAN_TF_OPTIONS else SCAN_TF_OPTIONS.index("5"),
+                key="qtw_he_tf",
+            )
+            htf_tf = hc2.selectbox(
+                "HTF",
+                options=HTF_OPTIONS,
+                index=HTF_OPTIONS.index(sf["htf_tf"]) if sf["htf_tf"] in HTF_OPTIONS else HTF_OPTIONS.index("15"),
+                help="Higher Timeframe shown in Mini Table Overlay (in-RAM resampled for 15/30/60).",
+                key="qtw_he_htf",
+            )
+            _he_sort_opts = ["Percentage", "Alphabetical", "Price"]
+            _cur_he_sort = str(sf.get("sort_by", "Percentage"))
+            sort_by = st.selectbox(
+                "Sort By",
+                options=_he_sort_opts,
+                index=_he_sort_opts.index(_cur_he_sort) if _cur_he_sort in _he_sort_opts else 0,
+                key="qtw_he_sort",
+            )
+            preload_htf = bool(sf.get("preload_htf", False))
+            bo_period = sf.get("bo_period", "PD")
+            bo_candle_size = float(sf.get("bo_candle_size", 0.25))
+            cr_back_days = int(sf.get("cr_back_days", 0))
+            st_cr_back_days = int(sf.get("st_cr_back_days", 0))
+            dx_both_st_cross = bool(sf.get("dx_both_st_cross", True))
+            use_st_flt = bool(sf.get("use_st_flt", False))
+            hl_st_cr = bool(sf.get("hl_st_cr", False))
+            use_rsi_flt = bool(sf.get("use_rsi_flt", False))
+            rsi_min = float(sf.get("rsi_min", 60.0))
+            rsi_max = float(sf.get("rsi_max", 70.0))
+            use_time_flt = bool(sf.get("use_time_flt", False))
+            time_start = int(sf.get("time_start", 1430))
+            time_end = int(sf.get("time_end", 1530))
+            show_stock_tb = bool(sf.get("show_stock_tb", True))
+            show_idx_tb = bool(sf.get("show_idx_tb", False))
+            show_vt = False
+            show_ltp = bool(sf.get("show_ltp", True))
+            show_pct_col = bool(sf.get("show_pct_col", True))
+            show_rsi_col = bool(sf.get("show_rsi_col", True))
+            show_obv_col = bool(sf.get("show_obv_col", True))
+            show_st_diff_col = bool(sf.get("show_st_diff_col", True))
+            st_diff_mult = str(sf.get("st_diff_mult", "3"))
+            show_st_cr_col = bool(sf.get("show_st_cr_col", True))
+            show_TZero = bool(sf.get("show_TZero", True))
+            show_bo_col = bool(sf.get("show_bo_col", True))
+            time_rows_filled = bool(sf.get("time_rows_filled", False))
+            hc_chart_mode = bool(sf.get("hc_chart_mode", True))
+            st.markdown("---")
+
+        with st.expander("Hover Chart Settings", expanded=False):
+            if not is_he:
+                hc_double_chart = st.checkbox(
+                    "Double Chart (Scan TF | HTF)",
+                    value=bool(sf.get("hc_double_chart", False)),
+                    help="Show Scan TF and HTF charts side by side on Symbol hover. (15/30/60 resample instantly in RAM; D uses Preload HTF.)",
+                    key="qtw_hc_double",
+                )
+            else:
+                hc_double_chart = bool(sf.get("hc_double_chart", False))
             hcc1, hcc2 = st.columns(2)
             hc_show_cloud = hcc1.checkbox("ST Fill Cloud", value=bool(sf.get("hc_show_cloud", False)), key="qtw_hc_cloud")
-            hc_show_mini_tbl = hcc2.checkbox("Mini Table Overlay", value=bool(sf.get("hc_show_mini_tbl", False)), key="qtw_hc_mini")
+            hc_show_mini_tbl = hcc2.checkbox("Mini Table", value=bool(sf.get("hc_show_mini_tbl", False)), key="qtw_hc_mini")
             hcc3, hcc4 = st.columns(2)
             hc_show_rsi = hcc3.checkbox("Show RSI (21)", value=bool(sf.get("hc_show_rsi", True)), key="qtw_hc_rsi")
             hc_show_obv = hcc4.checkbox("Show OBV (50)", value=bool(sf.get("hc_show_obv", True)), key="qtw_hc_obv")
             hcc5, hcc6 = st.columns(2)
-            hc_show_rs = hcc5.checkbox("Show RS / NIFTY", value=bool(sf.get("hc_show_rs", True)), key="qtw_hc_rs")
+            hc_show_rs = hcc5.checkbox("Show RS", value=bool(sf.get("hc_show_rs", True)), key="qtw_hc_rs")
             hc_show_price_line = hcc6.checkbox("Price Line", value=bool(sf.get("hc_show_price_line", True)), key="qtw_hc_pline")
             hc_bars = st.slider("Candles Shown", min_value=25, max_value=120, value=int(sf.get("hc_bars", 65)), step=5, key="qtw_hc_bars")
             hc_width = st.slider("Chart Width (px)", min_value=220, max_value=820, value=int(sf.get("hc_width", 440)), step=20, key="qtw_hc_width")
