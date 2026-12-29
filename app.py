@@ -421,11 +421,11 @@ def inject_theme_css(theme_mode: str) -> None:
     }}
     .st-key-qt_tabs_refresh_bar div[data-testid="stButton"] {{
         margin: 0 !important;
-        transform: translateY(20px) !important;
+        transform: translateY(38px) !important;
     }}
     .st-key-qt_tabs_refresh_bar div[data-testid="stButton"] > button {{
-        height: 30px !important;
-        min-height: 30px !important;
+        height: 28px !important;
+        min-height: 28px !important;
         padding: 0 12px !important;
         font-size: 12px !important;
         font-weight: 700 !important;
@@ -3772,6 +3772,64 @@ def _render_hawkeye_table(
         hc_cache.clear()
     _now_ist_he = get_ist_now()
 
+    show_mini_tbl = bool(sf.get("hc_show_mini_tbl", False))
+    htf_lbl = str(sf.get("htf_tf", "15"))
+    diff_mult = "1" if str(sf.get("st_diff_mult", "3")) == "1" else "3"
+    diff_src_key = "st1_diff_pct" if diff_mult == "1" else "st3_diff_pct"
+    diff_lbl_txt = f"Diff ST({diff_mult})"
+    can_res_htf = (
+        scan_lbl != "D" and htf_lbl != "D"
+        and int(htf_lbl) >= int(scan_lbl) and (int(htf_lbl) % int(scan_lbl) == 0)
+    )
+    b_htf_ts: Optional[np.ndarray] = None
+    b_htf_c: Optional[np.ndarray] = None
+    b_htf_sig = (0, 0.0)
+    m_cache = st.session_state.setdefault("_vt_htf_metrics_cache", {})
+    if show_mini_tbl and can_res_htf and df_bench_live is not None and not df_bench_live.empty:
+        df_bh = df_bench_live if htf_lbl == scan_lbl else fast_resample_ohlcv(df_bench_live, htf_lbl)
+        if df_bh is not None and not df_bh.empty:
+            b_htf_sig = (
+                int(df_bh["timestamp"].iloc[-1].timestamp()),
+                round(float(df_bh["close"].iloc[-1]), 2),
+            )
+            b_htf_ts = _ts_to_epoch_ns(df_bh["timestamp"])
+            b_htf_c = df_bh["close"].to_numpy(dtype=float)
+
+    def _build_htf_mini(df_c: Optional[pd.DataFrame], ck: str, live_p: Optional[float]):
+        if not show_mini_tbl or not can_res_htf or df_c is None or df_c.empty:
+            return None
+        s_len = len(df_c)
+        s_ts = int(df_c["timestamp"].iloc[-1].timestamp())
+        s_cl = round(float(df_c["close"].iloc[-1]), 2)
+        m_sig = ("he_hm", ck, scan_lbl, htf_lbl, s_len, s_ts, s_cl, b_htf_sig)
+        hm = m_cache.get(m_sig)
+        if hm is None:
+            df_h = df_c if htf_lbl == scan_lbl else fast_resample_ohlcv(df_c, htf_lbl)
+            hm = compute_vt_metrics_fast(df_h, b_htf_ts, b_htf_c)
+            m_cache[m_sig] = hm
+        if not hm.get("ok"):
+            return None
+        st_v_key = "st1_val" if diff_mult == "1" else "st3_val"
+        st_v = hm.get(st_v_key, np.nan)
+        lp_ok = live_p is not None and not (isinstance(live_p, float) and np.isnan(live_p)) and float(live_p) > 0
+        if lp_ok and st_v is not None and not (isinstance(st_v, float) and np.isnan(st_v)) and float(st_v) != 0:
+            dv = round(((float(live_p) - float(st_v)) / float(st_v)) * 100.0, 2)
+        else:
+            dv = hm.get(diff_src_key, np.nan)
+        d_ok = dv is not None and not (isinstance(dv, float) and np.isnan(dv))
+        return {
+            "st": str(hm.get("st_text", "—")),
+            "stS": int(hm.get("st_state", 0)),
+            "rsi": str(hm.get("rsi_text", "—")),
+            "rsiB": bool(hm.get("rsi_bull", False)),
+            "obv": str(hm.get("obv_text", "—")),
+            "obvB": bool(hm.get("obv_bull", False)),
+            "rs": str(hm.get("rs_text", "—")),
+            "rsB": bool(hm.get("rs_bull", False)),
+            "diff": f"{float(dv):+.2f}%" if d_ok else "—",
+            "diffS": (1 if float(dv) > 0 else (-1 if float(dv) < 0 else 0)) if d_ok else 0,
+        }
+
     def _build_one(df_c: Optional[pd.DataFrame], ck: str, live_p: Optional[float]):
         if df_c is None or df_c.empty:
             return None
@@ -3863,9 +3921,16 @@ def _render_hawkeye_table(
         ce_strk_lbl = f"{float(ce_strk):g}" if (ce_strk is not None and not (isinstance(ce_strk, float) and np.isnan(ce_strk))) else "—"
         pe_strk_lbl = f"{float(pe_strk):g}" if (pe_strk is not None and not (isinstance(pe_strk, float) and np.isnan(pe_strk))) else "—"
 
-        c_ce = _build_one(ce_pe_candles.get(ce_k) if ce_k else None, f"CE:{ce_k}", float(ce_ltp) if (ce_ltp is not None and not np.isnan(ce_ltp)) else None)
-        c_sp = _build_one(spot_candles.get(sym), f"SP:{sym}", float(sp_ltp) if (sp_ltp is not None and not np.isnan(sp_ltp)) else None)
-        c_pe = _build_one(ce_pe_candles.get(pe_k) if pe_k else None, f"PE:{pe_k}", float(pe_ltp) if (pe_ltp is not None and not np.isnan(pe_ltp)) else None)
+        df_ce_c = ce_pe_candles.get(ce_k) if ce_k else None
+        df_sp_c = spot_candles.get(sym)
+        df_pe_c = ce_pe_candles.get(pe_k) if pe_k else None
+        ce_lp_f = float(ce_ltp) if (ce_ltp is not None and not np.isnan(ce_ltp)) else None
+        sp_lp_f = float(sp_ltp) if (sp_ltp is not None and not np.isnan(sp_ltp)) else None
+        pe_lp_f = float(pe_ltp) if (pe_ltp is not None and not np.isnan(pe_ltp)) else None
+
+        c_ce = _build_one(df_ce_c, f"CE:{ce_k}", ce_lp_f)
+        c_sp = _build_one(df_sp_c, f"SP:{sym}", sp_lp_f)
+        c_pe = _build_one(df_pe_c, f"PE:{pe_k}", pe_lp_f)
 
         charts_payload[rid] = {"ce": c_ce, "sp": c_sp, "pe": c_pe}
         meta_payload[rid] = {
@@ -3873,6 +3938,9 @@ def _render_hawkeye_table(
             "ceLbl": f"{sym} {ce_strk_lbl} CE" if ce_strk_lbl != "—" else f"{sym} CE",
             "spLbl": f"{sym} SPOT",
             "peLbl": f"{sym} {pe_strk_lbl} PE" if pe_strk_lbl != "—" else f"{sym} PE",
+            "ceHtf": _build_htf_mini(df_ce_c, f"CE:{ce_k}", ce_lp_f),
+            "spHtf": _build_htf_mini(df_sp_c, f"SP:{sym}", sp_lp_f),
+            "peHtf": _build_htf_mini(df_pe_c, f"PE:{pe_k}", pe_lp_f),
             "cePct": _fmt_pct(ce_pct),
             "cePctPos": bool(ce_pct is not None and not np.isnan(ce_pct) and float(ce_pct) >= 0),
             "spPct": _fmt_pct(sp_pct),
@@ -3942,6 +4010,7 @@ def _render_hawkeye_table(
     meta_json = json.dumps(meta_payload, separators=(",", ":")).replace("</", "<\\/")
     hc_cfg_json = json.dumps({
         "showCloud": bool(sf.get("hc_show_cloud", False)),
+        "showMiniTbl": show_mini_tbl,
         "showRsi": bool(sf.get("hc_show_rsi", True)),
         "showObv": bool(sf.get("hc_show_obv", True)),
         "showRs": bool(sf.get("hc_show_rs", True)),
@@ -3949,6 +4018,12 @@ def _render_hawkeye_table(
         "chartW": int(sf.get("hc_width", 440)),
         "dark": is_dark,
         "scanTf": scan_lbl,
+        "htfTf": htf_lbl,
+        "diffMult": diff_mult,
+        "diffLabel": diff_lbl_txt,
+        "gBg": green_bg,
+        "rBg": red_bg,
+        "grBg": t["gray_bg"],
     })
 
     html_doc = f"""<!DOCTYPE html>
@@ -4046,10 +4121,10 @@ def _render_hawkeye_table(
     pointer-events: none;
   }}
   table.he tbody td.td-div {{
-    border-right: 2px solid {"#475569" if is_dark else "#94a3b8"};
+    border-right: 1px solid {t['border']};
   }}
   table.he thead th.th-div {{
-    border-right: 2px solid {"#475569" if is_dark else "#94a3b8"};
+    border-right: 1px solid {t['border']};
   }}
   table.he tbody tr:last-child td {{ border-bottom: none; }}
   table.he tbody tr:hover td {{ box-shadow: inset 0 0 0 9999px {row_hover}; }}
@@ -4143,6 +4218,47 @@ def _render_hawkeye_table(
     line-height: 1.4;
     color: {"#94a3b8" if is_dark else "#475569"};
   }}
+  .he-mini-wrap {{
+    position: absolute;
+    pointer-events: none;
+    z-index: 3;
+    background: {"rgba(15,23,42,0.72)" if is_dark else "rgba(255,255,255,0.65)"};
+    border: 1px solid #ffffff;
+    border-radius: 2px;
+    overflow: hidden;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.14);
+    line-height: 1.15;
+  }}
+  table.he-mini {{
+    border-collapse: collapse;
+    font-size: 7.5px;
+    color: {"#f1f5f9" if is_dark else "#000000"};
+    white-space: nowrap;
+  }}
+  table.he-mini th {{
+    background: rgba(0, 0, 0, 0.70);
+    color: #ffffff;
+    font-weight: 700;
+    padding: 1px 3.5px;
+    border-right: 1px solid #ffffff;
+    border-bottom: 1px solid #ffffff;
+    text-align: center;
+  }}
+  table.he-mini th:last-child {{ border-right: none; }}
+  table.he-mini td {{
+    padding: 1px 3.5px;
+    font-weight: 700;
+    border-top: 1px solid #ffffff;
+    border-right: 1px solid #ffffff;
+    text-align: center;
+  }}
+  table.he-mini td:last-child {{ border-right: none; }}
+  table.he-mini td.he-ml {{
+    text-align: left;
+    background: {"rgba(15,23,42,0.60)" if is_dark else "rgba(255,255,255,0.50)"};
+    color: {"#e2e8f0" if is_dark else "#000000"};
+    font-weight: 600;
+  }}
 </style>
 </head>
 <body>
@@ -4213,7 +4329,45 @@ def _render_hawkeye_table(
     return arr;
   }}
 
-  function renderPanel(c, label, pctStr, pctPos, accentBg, pw) {{
+  function renderHeMini(c, ht, hdrH) {{
+    if (!c || !c.bars || !c.bars.length) return "";
+    const lastC = c.bars[c.bars.length - 1][5];
+    const stBull = (c.d1 === -1 && c.d3 === -1);
+    const stBear = (c.d1 === 1 && c.d3 === 1);
+    const chStTxt = c.d3 === -1 ? "Bull" : "Bear";
+    const chStBg = stBull ? HC.gBg : (stBear ? HC.rBg : HC.grBg);
+    const rsiB = c.rsi > 50;
+    const chRsiTxt = (rsiB ? "Bull (" : "Bear (") + c.rsi.toFixed(1) + ")";
+    const chObvTxt = c.hv ? ((c.bars[c.bars.length - 1][11] > c.bars[c.bars.length - 1][12] ? "Bull (" : "Bear (") + c.obv_t + ")") : "—";
+    const chObvBg = c.hv ? ((c.bars[c.bars.length - 1][11] > c.bars[c.bars.length - 1][12]) ? HC.gBg : HC.rBg) : HC.grBg;
+    const rsB = c.rs > c.rs50;
+    const chRsTxt = (rsB ? "Bull (" : "Bear (") + c.rs.toFixed(4) + ")";
+    const refSt = HC.diffMult === "1" ? c.s1 : c.s3;
+    let chDiffTxt = "—", chDiffBg = HC.grBg;
+    if (refSt !== null && refSt !== 0 && isFinite(refSt)) {{
+      const dv = ((lastC - refSt) / refSt) * 100;
+      chDiffTxt = (dv >= 0 ? "+" : "") + dv.toFixed(2) + "%";
+      chDiffBg = dv > 0 ? HC.gBg : (dv < 0 ? HC.rBg : HC.grBg);
+    }}
+    const hOk = !!ht;
+    const hStBg = hOk ? (ht.stS === 1 ? HC.gBg : (ht.stS === -1 ? HC.rBg : HC.grBg)) : HC.grBg;
+    const hRsiBg = hOk ? (ht.rsiB ? HC.gBg : HC.rBg) : HC.grBg;
+    const hObvBg = hOk ? (ht.obvB ? HC.gBg : HC.rBg) : HC.grBg;
+    const hRsBg = hOk ? (ht.rsB ? HC.gBg : HC.rBg) : HC.grBg;
+    const hDiffBg = hOk ? (ht.diffS === 1 ? HC.gBg : (ht.diffS === -1 ? HC.rBg : HC.grBg)) : HC.grBg;
+    return '<div class="he-mini-wrap" style="left:6px;top:' + (hdrH + 3) + 'px;">' +
+      '<table class="he-mini">' +
+      '<thead><tr><th>Metric</th><th>' + esc(HC.scanTf) + '</th><th>HTF ' + esc(HC.htfTf) + '</th></tr></thead>' +
+      '<tbody>' +
+        '<tr><td class="he-ml">ST</td><td style="background:' + chStBg + ';">' + chStTxt + '</td><td style="background:' + hStBg + ';">' + esc(hOk ? ht.st : "—") + '</td></tr>' +
+        '<tr><td class="he-ml">RSI</td><td style="background:' + (rsiB ? HC.gBg : HC.rBg) + ';">' + esc(chRsiTxt) + '</td><td style="background:' + hRsiBg + ';">' + esc(hOk ? ht.rsi : "—") + '</td></tr>' +
+        '<tr><td class="he-ml">OBV</td><td style="background:' + chObvBg + ';">' + esc(chObvTxt) + '</td><td style="background:' + hObvBg + ';">' + esc(hOk ? ht.obv : "—") + '</td></tr>' +
+        '<tr><td class="he-ml">RS</td><td style="background:' + (rsB ? HC.gBg : HC.rBg) + ';">' + esc(chRsTxt) + '</td><td style="background:' + hRsBg + ';">' + esc(hOk ? ht.rs : "—") + '</td></tr>' +
+        '<tr><td class="he-ml">' + esc(HC.diffLabel) + '</td><td style="background:' + chDiffBg + ';">' + esc(chDiffTxt) + '</td><td style="background:' + hDiffBg + ';">' + esc(hOk ? ht.diff : "—") + '</td></tr>' +
+      '</tbody></table></div>';
+  }}
+
+  function renderPanel(c, label, pctStr, pctPos, accentBg, pw, showMini, htInfo) {{
     const D = HC.dark;
     const bg = D ? "#0f172a" : "#ffffff";
     const grid = D ? "rgba(148,163,184,0.12)" : "rgba(15,23,42,0.065)";
@@ -4456,7 +4610,8 @@ def _render_hawkeye_table(
     }}
     parts.push('<line x1="0" y1="' + xBase + '" x2="' + pw + '" y2="' + xBase + '" stroke="' + divCol + '" stroke-width="0.85"/>');
     parts.push('</svg>');
-    return '<div class="he-panel" style="width:' + pw + 'px;height:' + svgH + 'px;">' + parts.join("") + '</div>';
+    const miniHtml = (HC.showMiniTbl && showMini) ? renderHeMini(c, htInfo, hdrH) : "";
+    return '<div class="he-panel" style="width:' + pw + 'px;height:' + svgH + 'px;">' + parts.join("") + miniHtml + '</div>';
   }}
 
   let curPopupMode = "all";
@@ -4470,16 +4625,16 @@ def _render_hawkeye_table(
     const peBg = HC.dark ? "rgba(220,38,38,0.14)" : "rgba(220,38,38,0.08)";
     if (curPopupMode === "ce") {{
       const pw = Math.max(220, Math.min(HC.chartW, vw - 24));
-      popup.innerHTML = '<div class="he-row">' + renderPanel(ch.ce, m.ceLbl, m.cePct, m.cePctPos, ceBg, pw) + '</div>';
+      popup.innerHTML = '<div class="he-row">' + renderPanel(ch.ce, m.ceLbl, m.cePct, m.cePctPos, ceBg, pw, true, m.ceHtf) + '</div>';
     }} else if (curPopupMode === "pe") {{
       const pw = Math.max(220, Math.min(HC.chartW, vw - 24));
-      popup.innerHTML = '<div class="he-row">' + renderPanel(ch.pe, m.peLbl, m.pePct, m.pePctPos, peBg, pw) + '</div>';
+      popup.innerHTML = '<div class="he-row">' + renderPanel(ch.pe, m.peLbl, m.pePct, m.pePctPos, peBg, pw, true, m.peHtf) + '</div>';
     }} else {{
       const pw = Math.max(220, Math.min(HC.chartW, Math.floor((vw - 24) / 3)));
       popup.innerHTML = '<div class="he-row">' +
-        renderPanel(ch.ce, m.ceLbl, m.cePct, m.cePctPos, ceBg, pw) +
-        renderPanel(ch.sp, m.spLbl, m.spPct, m.spPctPos, spBg, pw) +
-        renderPanel(ch.pe, m.peLbl, m.pePct, m.pePctPos, peBg, pw) +
+        renderPanel(ch.ce, m.ceLbl, m.cePct, m.cePctPos, ceBg, pw, false, m.ceHtf) +
+        renderPanel(ch.sp, m.spLbl, m.spPct, m.spPctPos, spBg, pw, true, m.spHtf) +
+        renderPanel(ch.pe, m.peLbl, m.pePct, m.pePctPos, peBg, pw, false, m.peHtf) +
         '</div>';
     }}
     popup.style.display = "block";
@@ -5174,7 +5329,6 @@ with tab_he:
     elif not os.path.exists(FILES["FO_Bhavcopy"]):
         st.info("Fetch or upload '2. Options Bhavcopy (F&O)' in the sidebar to use HawkEye.")
     else:
-        st.caption("Hover **Symbol** for all 3 charts (**CE | SPOT | PE**), **CE Strike** for CE chart only, or **PE Strike** for PE chart only. Use **Hover Chart Settings** in the right sidebar to toggle `ST Fill Cloud`, `RSI`, `OBV`, `RS`, `Candles Shown`, and `Chart Width`.")
         strike_file_he = FILES["Strike_Selection"] if os.path.exists(FILES["Strike_Selection"]) else None
         df_fo_he, _, _ = process_fo_bhavcopy(
             FILES["FO_Bhavcopy"], fo_json_df,
