@@ -443,28 +443,33 @@ def inject_theme_css(theme_mode: str) -> None:
     .st-key-hdr_row_qt_fo_ce,
     .st-key-hdr_row_qt_fo_pe,
     .st-key-hdr_row_qt_stocks,
-    .st-key-hdr_row_qt_indices {{
+    .st-key-hdr_row_qt_indices,
+    .st-key-hdr_row_qt_hawkeye {{
         display: flex !important;
         flex-direction: row !important;
         flex-wrap: nowrap !important;
         align-items: center !important;
         gap: 8px !important;
         width: 100% !important;
-        margin: 0.15rem 0 -0.4rem 0 !important;
+        margin: 0.15rem 0 0.35rem 0 !important;
     }}
     .st-key-hdr_row_qt_fo_ce > [data-testid="stElementContainer"],
     .st-key-hdr_row_qt_fo_pe > [data-testid="stElementContainer"],
     .st-key-hdr_row_qt_stocks > [data-testid="stElementContainer"],
-    .st-key-hdr_row_qt_indices > [data-testid="stElementContainer"] {{
+    .st-key-hdr_row_qt_indices > [data-testid="stElementContainer"],
+    .st-key-hdr_row_qt_hawkeye > [data-testid="stElementContainer"] {{
         margin: 0 !important;
         padding: 0 !important;
         display: flex !important;
         align-items: center !important;
+        align-self: center !important;
+        height: 44px !important;
     }}
     .st-key-hdr_row_qt_fo_ce > [data-testid="stElementContainer"]:first-child,
     .st-key-hdr_row_qt_fo_pe > [data-testid="stElementContainer"]:first-child,
     .st-key-hdr_row_qt_stocks > [data-testid="stElementContainer"]:first-child,
-    .st-key-hdr_row_qt_indices > [data-testid="stElementContainer"]:first-child {{
+    .st-key-hdr_row_qt_indices > [data-testid="stElementContainer"]:first-child,
+    .st-key-hdr_row_qt_hawkeye > [data-testid="stElementContainer"]:first-child {{
         flex: 1 1 0% !important;
         width: auto !important;
         min-width: 0 !important;
@@ -472,7 +477,8 @@ def inject_theme_css(theme_mode: str) -> None:
     .st-key-hdr_row_qt_fo_ce > [data-testid="stElementContainer"]:last-child,
     .st-key-hdr_row_qt_fo_pe > [data-testid="stElementContainer"]:last-child,
     .st-key-hdr_row_qt_stocks > [data-testid="stElementContainer"]:last-child,
-    .st-key-hdr_row_qt_indices > [data-testid="stElementContainer"]:last-child {{
+    .st-key-hdr_row_qt_indices > [data-testid="stElementContainer"]:last-child,
+    .st-key-hdr_row_qt_hawkeye > [data-testid="stElementContainer"]:last-child {{
         flex: 0 0 auto !important;
         width: auto !important;
     }}
@@ -480,32 +486,43 @@ def inject_theme_css(theme_mode: str) -> None:
     .st-key-hdr_row_qt_fo_pe [data-testid="stMarkdown"],
     .st-key-hdr_row_qt_stocks [data-testid="stMarkdown"],
     .st-key-hdr_row_qt_indices [data-testid="stMarkdown"],
+    .st-key-hdr_row_qt_hawkeye [data-testid="stMarkdown"],
     .st-key-hdr_row_qt_fo_ce [data-testid="stMarkdownContainer"],
     .st-key-hdr_row_qt_fo_pe [data-testid="stMarkdownContainer"],
     .st-key-hdr_row_qt_stocks [data-testid="stMarkdownContainer"],
-    .st-key-hdr_row_qt_indices [data-testid="stMarkdownContainer"] {{
+    .st-key-hdr_row_qt_indices [data-testid="stMarkdownContainer"],
+    .st-key-hdr_row_qt_hawkeye [data-testid="stMarkdownContainer"] {{
         margin: 0 !important;
         padding: 0 !important;
         width: 100% !important;
         display: flex !important;
         align-items: center !important;
+        line-height: 1 !important;
     }}
     .st-key-hdr_row_qt_fo_ce div[data-testid="stDownloadButton"],
     .st-key-hdr_row_qt_fo_pe div[data-testid="stDownloadButton"],
     .st-key-hdr_row_qt_stocks div[data-testid="stDownloadButton"],
-    .st-key-hdr_row_qt_indices div[data-testid="stDownloadButton"] {{
+    .st-key-hdr_row_qt_indices div[data-testid="stDownloadButton"],
+    .st-key-hdr_row_qt_hawkeye div[data-testid="stDownloadButton"] {{
         margin: 0 !important;
         padding: 0 !important;
         display: flex !important;
         align-items: center !important;
         flex: 0 0 auto !important;
+        height: 44px !important;
     }}
     .st-key-hdr_row_qt_fo_ce div[data-testid="stDownloadButton"] > button,
     .st-key-hdr_row_qt_fo_pe div[data-testid="stDownloadButton"] > button,
     .st-key-hdr_row_qt_stocks div[data-testid="stDownloadButton"] > button,
-    .st-key-hdr_row_qt_indices div[data-testid="stDownloadButton"] > button {{
+    .st-key-hdr_row_qt_indices div[data-testid="stDownloadButton"] > button,
+    .st-key-hdr_row_qt_hawkeye div[data-testid="stDownloadButton"] > button {{
         height: 44px !important;
         min-height: 44px !important;
+        line-height: 1 !important;
+        box-sizing: border-box !important;
+        display: inline-flex !important;
+        align-items: center !important;
+        justify-content: center !important;
         padding: 0 14px !important;
         margin: 0 !important;
         white-space: nowrap !important;
@@ -5559,10 +5576,41 @@ with tab_he:
                 else:
                     combined.sort(key=lambda r: float(r["sp_pct"]) if (r["sp_pct"] is not None and not np.isnan(r["sp_pct"])) else -1e18, reverse=True)
 
-                st.caption(
-                    f"Symbols: **{len(combined)}** · TF: **{he_sf['scan_tf']}** · "
-                    f"Loaded — CE: **{ce_ld}/{len(combined)}** · SPOT: **{sp_ld}/{len(combined)}** · PE: **{pe_ld}/{len(combined)}**"
-                )
+                _he_ts = get_ist_now().strftime("%Y-%m-%d_%H-%M-%S")
+                _he_csv_rows = [
+                    {
+                        "CE Strike": r.get("ce_strike"),
+                        "CE LTP": r.get("ce_ltp"),
+                        "CE % CHG": r.get("ce_pct"),
+                        "Symbol": r.get("sym"),
+                        "SPOT LTP": r.get("sp_ltp"),
+                        "SPOT % CHG": r.get("sp_pct"),
+                        "PE Strike": r.get("pe_strike"),
+                        "PE LTP": r.get("pe_ltp"),
+                        "PE % CHG": r.get("pe_pct"),
+                    }
+                    for r in combined
+                ]
+                _he_csv_bytes = pd.DataFrame(_he_csv_rows).to_csv(index=False).encode("utf-8") if _he_csv_rows else b""
+                _tf_disp = f"{he_sf['scan_tf']}m" if str(he_sf["scan_tf"]).isdigit() else str(he_sf["scan_tf"])
+                with st.container(horizontal=True, vertical_alignment="center", gap="small", key="hdr_row_qt_hawkeye"):
+                    st.markdown(
+                        f'<div class="qf-section-hdr qf-section-hdr-spot">'
+                        f'<span>🦅 HawkEye (CE · SPOT · PE) · TF: {_tf_disp}</span>'
+                        f'<span class="qf-count-pill qf-count-pill-spot">{len(combined)} symbols · Charts: CE {ce_ld} · SPOT {sp_ld} · PE {pe_ld}</span>'
+                        f'</div>',
+                        unsafe_allow_html=True,
+                        width="stretch",
+                    )
+                    st.download_button(
+                        "📥 CSV",
+                        data=_he_csv_bytes,
+                        file_name=f"qt_hawkeye_{_he_ts}.csv",
+                        mime="text/csv",
+                        key="dl_qt_hawkeye",
+                        disabled=not _he_csv_rows,
+                        help=f"Download as qt_hawkeye_{_he_ts}.csv",
+                    )
                 _render_hawkeye_table(combined, cur_sf, df_bench_live, fo_c_map, sp_c_map)
 
             render_hawkeye_tab()
