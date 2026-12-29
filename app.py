@@ -403,6 +403,43 @@ def inject_theme_css(theme_mode: str) -> None:
     .qf-kpi-sub {{ font-size: 0.75rem; color: {t['muted']}; margin-top: 2px; font-weight: 500; }}
 
     /* Aligned Section Header Cards + CSV Button Row */
+    .st-key-qt_tabs_refresh_bar {{
+        display: flex !important;
+        flex-direction: row !important;
+        justify-content: flex-end !important;
+        align-items: center !important;
+        height: 0 !important;
+        overflow: visible !important;
+        margin: 0 0 -1rem 0 !important;
+        padding: 0 !important;
+        position: relative !important;
+        z-index: 25 !important;
+    }}
+    .st-key-qt_tabs_refresh_bar > div {{
+        width: auto !important;
+        flex: 0 0 auto !important;
+    }}
+    .st-key-qt_tabs_refresh_bar div[data-testid="stButton"] {{
+        margin: 0 !important;
+        transform: translateY(20px) !important;
+    }}
+    .st-key-qt_tabs_refresh_bar div[data-testid="stButton"] > button {{
+        height: 30px !important;
+        min-height: 30px !important;
+        padding: 0 12px !important;
+        font-size: 12px !important;
+        font-weight: 700 !important;
+        border-radius: 8px !important;
+        white-space: nowrap !important;
+        border: 1px solid {t['border']} !important;
+        background: {t['surface']} !important;
+        color: {t['text']} !important;
+        box-shadow: 0 1px 3px rgba(15,23,42,0.06) !important;
+    }}
+    .st-key-qt_tabs_refresh_bar div[data-testid="stButton"] > button:hover {{
+        border-color: #2563eb !important;
+        color: #2563eb !important;
+    }}
     .st-key-hdr_row_qt_fo_ce,
     .st-key-hdr_row_qt_fo_pe,
     .st-key-hdr_row_qt_stocks,
@@ -665,12 +702,21 @@ DEFAULT_FILTERS: Dict[str, Any] = {
     "min_strike": "1000",
     "max_lot": "300",
     "chk_tv": True,
-    "chk_tp": False,
+    "chk_tp": True,
     "chk_broker": False,
+    "fo_chk_tv": True,
+    "fo_chk_tp": True,
+    "fo_chk_broker": False,
+    "eq_chk_tv": True,
+    "eq_chk_tp": True,
+    "eq_chk_broker": False,
+    "he_chk_tv": False,
+    "he_chk_tp": False,
+    "he_chk_broker": False,
 }
 
 
-def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]:
+def render_filter_sidebar(show_options_controls: bool = False, active_segment: str = "fo") -> Dict[str, Any]:
     """Docked right sidebar containing all Q-Trend Scanner v2.0 filters & columns."""
     if "qt_filters" not in st.session_state:
         st.session_state["qt_filters"] = dict(DEFAULT_FILTERS)
@@ -926,10 +972,23 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
             hc_bars = st.slider("Candles Shown", min_value=25, max_value=120, value=int(sf.get("hc_bars", 65)), step=5, key="qtw_hc_bars")
             hc_width = st.slider("Chart Width (px)", min_value=220, max_value=820, value=int(sf.get("hc_width", 440)), step=20, key="qtw_hc_width")
 
-        st.caption("Scrip Columns", help="TV: Tradingview Scrip · TP: Trade Point Scrip · Broker: Broker Scrip")
-        chk_tv = st.checkbox("TV", value=bool(sf["chk_tv"]), key="qtw_tv")
-        chk_tp = st.checkbox("TP", value=bool(sf["chk_tp"]), key="qtw_tp")
-        chk_broker = st.checkbox("Broker", value=bool(sf["chk_broker"]), key="qtw_broker")
+        st.caption("Scrip Columns", help="Independent per tab (Options / Spot / HawkEye). TV: Tradingview Scrip · TP: Trade Point Scrip · Broker: Broker Scrip")
+        seg_p = active_segment if active_segment in ("fo", "eq", "he") else "fo"
+        _seg_def_tv = seg_p in ("fo", "eq")
+        _seg_def_tp = seg_p in ("fo", "eq")
+        chk_tv = st.checkbox("TV", value=bool(sf.get(f"{seg_p}_chk_tv", _seg_def_tv)), key=f"qtw_{seg_p}_tv")
+        chk_tp = st.checkbox("TP", value=bool(sf.get(f"{seg_p}_chk_tp", _seg_def_tp)), key=f"qtw_{seg_p}_tp")
+        chk_broker = st.checkbox("Broker", value=bool(sf.get(f"{seg_p}_chk_broker", False)), key=f"qtw_{seg_p}_broker")
+
+        _fo_tv = chk_tv if seg_p == "fo" else bool(sf.get("fo_chk_tv", True))
+        _fo_tp = chk_tp if seg_p == "fo" else bool(sf.get("fo_chk_tp", True))
+        _fo_brk = chk_broker if seg_p == "fo" else bool(sf.get("fo_chk_broker", False))
+        _eq_tv = chk_tv if seg_p == "eq" else bool(sf.get("eq_chk_tv", True))
+        _eq_tp = chk_tp if seg_p == "eq" else bool(sf.get("eq_chk_tp", True))
+        _eq_brk = chk_broker if seg_p == "eq" else bool(sf.get("eq_chk_broker", False))
+        _he_tv = chk_tv if seg_p == "he" else bool(sf.get("he_chk_tv", False))
+        _he_tp = chk_tp if seg_p == "he" else bool(sf.get("he_chk_tp", False))
+        _he_brk = chk_broker if seg_p == "he" else bool(sf.get("he_chk_broker", False))
 
         st.session_state["qt_filters"] = {
             "search": search,
@@ -983,6 +1042,15 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
             "chk_tv": chk_tv,
             "chk_tp": chk_tp,
             "chk_broker": chk_broker,
+            "fo_chk_tv": _fo_tv,
+            "fo_chk_tp": _fo_tp,
+            "fo_chk_broker": _fo_brk,
+            "eq_chk_tv": _eq_tv,
+            "eq_chk_tp": _eq_tp,
+            "eq_chk_broker": _eq_brk,
+            "he_chk_tv": _he_tv,
+            "he_chk_tp": _he_tp,
+            "he_chk_broker": _he_brk,
         }
 
     st.html(
@@ -2947,7 +3015,7 @@ def run_equity_index_scan(
     for inst in instruments:
         sym = inst["symbol"]
         nse_sym = inst["nse_symbol"]
-        live_p = float(ltp_map.get(inst[key_field], 0.0) or 0.0)
+        live_p = float(ltp_map.get(inst[key_field]) or ltp_map.get(str(inst[key_field]).upper()) or 0.0)
         df_c = candle_map.get(sym)
 
         if df_c is not None and not df_c.empty:
@@ -2985,6 +3053,14 @@ def run_equity_index_scan(
                     bo_prev_h=ohlc.get("bo_prev_h"),
                     bo_prev_l=ohlc.get("bo_prev_l"),
                 )
+            elif live_p > 0:
+                row = analyze_symbol_from_ohlc(
+                    symbol=sym,
+                    ltp=live_p,
+                    prev_day_close=None,
+                    bo_prev_h=None,
+                    bo_prev_l=None,
+                )
             else:
                 row = {"Symbol": sym, "HasData": False}
         row = dict(row)
@@ -2996,6 +3072,10 @@ def run_equity_index_scan(
             row["Tradingview Scrip"] = f"NSE:{sym},"
             row["Trade Point Scrip"] = f"{sym}-EQ"
             row["Broker Scrip"] = f"{sym} EQ"
+        elif cache_label == "indices":
+            row["Tradingview Scrip"] = f"NSE:{sym},"
+            row["Trade Point Scrip"] = sym
+            row["Broker Scrip"] = sym
         rows.append(row)
 
     if len(analysis_cache) > 1500:
@@ -3616,6 +3696,7 @@ run_every = refresh_interval if auto_refresh else None
 force_refresh = st.session_state.pop("force_refresh_qt", False)
 st.session_state["_outer_ran_eq"] = True
 st.session_state["_outer_ran_fo"] = True
+st.session_state["_outer_ran_he"] = True
 
 pre_sf = st.session_state.get("qt_filters", dict(DEFAULT_FILTERS))
 bench_inst = resolve_benchmark_instrument(idx_df)
@@ -3649,13 +3730,853 @@ render_header(
     target_exp=header_target_exp,
 )
 
-tab_fo, tab_eq = st.tabs(
-    ["⚡ Options", "📈 Spot & Indices"],
+# =====================================================================
+# HawkEye (CE | SPOT | PE) Triple-Chart View
+# =====================================================================
+def _render_hawkeye_table(
+    rows_data: List[Dict[str, Any]],
+    sf: Dict[str, Any],
+    df_bench_live: Optional[pd.DataFrame],
+    ce_pe_candles: Dict[str, pd.DataFrame],
+    spot_candles: Dict[str, pd.DataFrame],
+) -> None:
+    if not rows_data:
+        st.info("No matching CE / SPOT / PE rows for the current filters.")
+        return
+
+    t = THEME
+    is_dark = (THEME_MODE == "dark")
+    hdr_bg = "#1e293b" if is_dark else "#f8fafc"
+    row_hover = "rgba(148,163,184,0.12)" if is_dark else "rgba(15,23,42,0.04)"
+    ce_hdr_bg = "rgba(22,163,74,0.16)" if is_dark else "rgba(22,163,74,0.10)"
+    sp_hdr_bg = "rgba(56,189,248,0.16)" if is_dark else "rgba(37,99,235,0.09)"
+    pe_hdr_bg = "rgba(220,38,38,0.16)" if is_dark else "rgba(220,38,38,0.10)"
+    green_bg, red_bg = t["green_bg"], t["red_bg"]
+    kpi_g, kpi_r = t["kpi_green"], t["kpi_red"]
+    scan_lbl = str(sf.get("scan_tf", "5"))
+    hc_bars = int(sf.get("hc_bars", 65))
+
+    b_ts_ns: Optional[np.ndarray] = None
+    b_close: Optional[np.ndarray] = None
+    b_sig = (0, 0.0)
+    if df_bench_live is not None and not df_bench_live.empty:
+        b_sig = (
+            int(df_bench_live["timestamp"].iloc[-1].timestamp()),
+            round(float(df_bench_live["close"].iloc[-1]), 2),
+        )
+        b_ts_ns = _ts_to_epoch_ns(df_bench_live["timestamp"])
+        b_close = df_bench_live["close"].to_numpy(dtype=float)
+
+    hc_cache = st.session_state.setdefault("_hc_cache", {})
+    if len(hc_cache) > 3000:
+        hc_cache.clear()
+    _now_ist_he = get_ist_now()
+
+    def _build_one(df_c: Optional[pd.DataFrame], ck: str, live_p: Optional[float]):
+        if df_c is None or df_c.empty:
+            return None
+        s_len = len(df_c)
+        s_ts = int(df_c["timestamp"].iloc[-1].timestamp())
+        s_cl = round(float(df_c["close"].iloc[-1]), 2)
+        lp_r = round(float(live_p), 2) if (live_p is not None and live_p > 0) else 0.0
+        key = ("he", ck, scan_lbl, s_len, s_ts, s_cl, lp_r, b_sig, hc_bars)
+        if key in hc_cache:
+            return hc_cache[key]
+        res = build_hover_chart_data(df_c, b_ts_ns, b_close, tf_label=scan_lbl, max_bars=hc_bars, live_ltp=live_p, now_ist=_now_ist_he)
+        hc_cache[key] = res
+        return res
+
+    def _fmt_num(v: Any, dec: int = 2) -> str:
+        if v is None or (isinstance(v, float) and np.isnan(v)):
+            return "—"
+        return f"{float(v):.{dec}f}"
+
+    def _fmt_pct(v: Any) -> str:
+        if v is None or (isinstance(v, float) and np.isnan(v)):
+            return "—"
+        return f"{float(v):+.2f}%"
+
+    def _pct_style(v: Any) -> str:
+        if v is None or (isinstance(v, float) and np.isnan(v)):
+            return ""
+        fv = float(v)
+        if fv > 0:
+            return f' style="background-color:{green_bg};color:{kpi_g};"'
+        if fv < 0:
+            return f' style="background-color:{red_bg};color:{kpi_r};"'
+        return ""
+
+    def _sort_num(v: Any) -> str:
+        if v is None or (isinstance(v, float) and np.isnan(v)):
+            return ""
+        return str(float(v))
+
+    def _esc(s: Any) -> str:
+        return html_lib.escape(str(s), quote=True)
+
+    show_tv = bool(sf.get("he_chk_tv", False))
+    show_tp = bool(sf.get("he_chk_tp", False))
+    show_brk = bool(sf.get("he_chk_broker", False))
+    n_sc = int(show_tv) + int(show_tp) + int(show_brk)
+    g_span = 3 + n_sc
+
+    charts_payload: Dict[str, Dict[str, Any]] = {}
+    meta_payload: Dict[str, Dict[str, Any]] = {}
+    body_rows: List[str] = []
+
+    def _sc_tds(tv_v: str, tp_v: str, brk_v: str, add_div: bool) -> str:
+        out = []
+        active_cols = []
+        if show_tv:
+            active_cols.append(("tv", tv_v))
+        if show_tp:
+            active_cols.append(("tp", tp_v))
+        if show_brk:
+            active_cols.append(("brk", brk_v))
+        for ci, (kind, val) in enumerate(active_cols):
+            is_last = (ci == len(active_cols) - 1)
+            div_cls = " td-div" if (add_div and is_last) else ""
+            s_val = str(val or "").strip()
+            disp_v = _esc(s_val) if s_val else "—"
+            if kind == "tv":
+                tv_clean = s_val.rstrip(",").strip()
+                tv_attr = f' data-tv="{_esc(tv_clean)}"' if tv_clean else ""
+                out.append(f'<td class="td-tv{div_cls}" data-val="{_esc(s_val)}"{tv_attr} title="Right-click for TradingView options">{disp_v}</td>')
+            else:
+                out.append(f'<td class="{div_cls.strip()}" data-val="{_esc(s_val)}">{disp_v}</td>')
+        return "".join(out)
+
+    for idx, r in enumerate(rows_data, start=1):
+        rid = str(idx - 1)
+        sym = str(r["sym"])
+        ce_k = str(r.get("ce_key") or "")
+        pe_k = str(r.get("pe_key") or "")
+        ce_strk = r.get("ce_strike")
+        pe_strk = r.get("pe_strike")
+        ce_ltp = r.get("ce_ltp")
+        ce_pct = r.get("ce_pct")
+        sp_ltp = r.get("sp_ltp")
+        sp_pct = r.get("sp_pct")
+        pe_ltp = r.get("pe_ltp")
+        pe_pct = r.get("pe_pct")
+
+        ce_strk_lbl = f"{float(ce_strk):g}" if (ce_strk is not None and not (isinstance(ce_strk, float) and np.isnan(ce_strk))) else "—"
+        pe_strk_lbl = f"{float(pe_strk):g}" if (pe_strk is not None and not (isinstance(pe_strk, float) and np.isnan(pe_strk))) else "—"
+
+        c_ce = _build_one(ce_pe_candles.get(ce_k) if ce_k else None, f"CE:{ce_k}", float(ce_ltp) if (ce_ltp is not None and not np.isnan(ce_ltp)) else None)
+        c_sp = _build_one(spot_candles.get(sym), f"SP:{sym}", float(sp_ltp) if (sp_ltp is not None and not np.isnan(sp_ltp)) else None)
+        c_pe = _build_one(ce_pe_candles.get(pe_k) if pe_k else None, f"PE:{pe_k}", float(pe_ltp) if (pe_ltp is not None and not np.isnan(pe_ltp)) else None)
+
+        charts_payload[rid] = {"ce": c_ce, "sp": c_sp, "pe": c_pe}
+        meta_payload[rid] = {
+            "sym": sym,
+            "ceLbl": f"{sym} {ce_strk_lbl} CE" if ce_strk_lbl != "—" else f"{sym} CE",
+            "spLbl": f"{sym} SPOT",
+            "peLbl": f"{sym} {pe_strk_lbl} PE" if pe_strk_lbl != "—" else f"{sym} PE",
+            "cePct": _fmt_pct(ce_pct),
+            "cePctPos": bool(ce_pct is not None and not np.isnan(ce_pct) and float(ce_pct) >= 0),
+            "spPct": _fmt_pct(sp_pct),
+            "spPctPos": bool(sp_pct is not None and not np.isnan(sp_pct) and float(sp_pct) >= 0),
+            "pePct": _fmt_pct(pe_pct),
+            "pePctPos": bool(pe_pct is not None and not np.isnan(pe_pct) and float(pe_pct) >= 0),
+        }
+
+        end_div = " td-div" if n_sc == 0 else ""
+        ce_sc_html = _sc_tds(r.get("ce_tv", ""), r.get("ce_tp", ""), r.get("ce_brk", ""), add_div=True)
+        sp_sc_html = _sc_tds(r.get("sp_tv", ""), r.get("sp_tp", ""), r.get("sp_brk", ""), add_div=True)
+        pe_sc_html = _sc_tds(r.get("pe_tv", ""), r.get("pe_tp", ""), r.get("pe_brk", ""), add_div=False)
+
+        body_rows.append(
+            f'<tr data-rid="{rid}">'
+            f'<td class="td-sr" data-val="{idx}">{idx}</td>'
+            f'<td class="td-num td-hover" data-rid="{rid}" data-val="{_sort_num(ce_strk)}"><span class="sym-hover">{_esc(ce_strk_lbl)}</span></td>'
+            f'<td class="td-num" data-val="{_sort_num(ce_ltp)}">{_fmt_num(ce_ltp)}</td>'
+            f'<td class="td-num{end_div}"{_pct_style(ce_pct)} data-val="{_sort_num(ce_pct)}">{_fmt_pct(ce_pct)}</td>'
+            f'{ce_sc_html}'
+            f'<td class="td-sym td-hover" data-rid="{rid}" data-val="{_esc(sym)}"><span class="sym-hover">{_esc(sym)}</span></td>'
+            f'<td class="td-num" data-val="{_sort_num(sp_ltp)}">{_fmt_num(sp_ltp)}</td>'
+            f'<td class="td-num{end_div}"{_pct_style(sp_pct)} data-val="{_sort_num(sp_pct)}">{_fmt_pct(sp_pct)}</td>'
+            f'{sp_sc_html}'
+            f'<td class="td-num td-hover" data-rid="{rid}" data-val="{_sort_num(pe_strk)}"><span class="sym-hover">{_esc(pe_strk_lbl)}</span></td>'
+            f'<td class="td-num" data-val="{_sort_num(pe_ltp)}">{_fmt_num(pe_ltp)}</td>'
+            f'<td class="td-num"{_pct_style(pe_pct)} data-val="{_sort_num(pe_pct)}">{_fmt_pct(pe_pct)}</td>'
+            f'{pe_sc_html}'
+            f'</tr>'
+        )
+
+    sub_ths: List[str] = []
+    _col_i = 1
+    def _add_sub(label: str, dtype: str, extra_cls: str = "", style_s: str = "") -> None:
+        nonlocal _col_i
+        cls_a = f' class="{extra_cls.strip()}"' if extra_cls.strip() else ""
+        st_a = f' style="{style_s}"' if style_s else ""
+        sub_ths.append(f'<th data-col="{_col_i}" data-type="{dtype}"{cls_a}{st_a}>{label}</th>')
+        _col_i += 1
+    def _add_sc_ths(add_div: bool) -> None:
+        sc_lbls = []
+        if show_tv:
+            sc_lbls.append("TV Scrip")
+        if show_tp:
+            sc_lbls.append("TP Scrip")
+        if show_brk:
+            sc_lbls.append("Broker Scrip")
+        for si, sl in enumerate(sc_lbls):
+            _add_sub(sl, "str", "th-div" if (add_div and si == len(sc_lbls) - 1) else "")
+    _add_sub("Strike", "num")
+    _add_sub("LTP", "num")
+    _add_sub("% CHG", "num", "th-div" if n_sc == 0 else "")
+    _add_sc_ths(True)
+    _add_sub("Symbol", "str", "", "text-align:left;")
+    _add_sub("LTP", "num")
+    _add_sub("% CHG", "num", "th-div" if n_sc == 0 else "")
+    _add_sc_ths(True)
+    _add_sub("Strike", "num")
+    _add_sub("LTP", "num")
+    _add_sub("% CHG", "num")
+    _add_sc_ths(False)
+    sub_hdr_html = "".join(sub_ths)
+
+    tbl_max_h = min(760, max(320, 74 + len(rows_data) * 33))
+    iframe_h = min(880, max(610, 86 + len(rows_data) * 33))
+    charts_json = json.dumps(charts_payload, separators=(",", ":")).replace("</", "<\\/")
+    meta_json = json.dumps(meta_payload, separators=(",", ":")).replace("</", "<\\/")
+    hc_cfg_json = json.dumps({
+        "showCloud": bool(sf.get("hc_show_cloud", False)),
+        "showRsi": bool(sf.get("hc_show_rsi", True)),
+        "showObv": bool(sf.get("hc_show_obv", True)),
+        "showRs": bool(sf.get("hc_show_rs", True)),
+        "showPriceLine": bool(sf.get("hc_show_price_line", True)),
+        "chartW": int(sf.get("hc_width", 440)),
+        "dark": is_dark,
+        "scanTf": scan_lbl,
+    })
+
+    html_doc = f"""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  * {{ box-sizing: border-box; }}
+  html, body {{
+    margin: 0; padding: 0;
+    background: transparent;
+    color: {t['text']};
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    font-size: 13px;
+  }}
+  .wrap {{
+    width: 100%;
+    max-height: {tbl_max_h}px;
+    overflow: auto;
+    border: 1px solid {t['border']};
+    border-radius: 10px;
+    background: {t['surface']};
+  }}
+  table.he {{
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: auto;
+  }}
+  table.he thead tr.grp th {{
+    position: sticky;
+    top: 0;
+    z-index: 6;
+    font-size: 11.5px;
+    font-weight: 800;
+    letter-spacing: 0.3px;
+    padding: 6px 10px;
+    border-bottom: 1px solid {t['border']};
+    border-right: 1px solid {t['border']};
+    text-align: center;
+    white-space: nowrap;
+  }}
+  table.he thead tr.sub th {{
+    position: sticky;
+    top: 28px;
+    z-index: 5;
+    background: {hdr_bg};
+    color: {t['text']};
+    font-weight: 700;
+    font-size: 11.5px;
+    padding: 6px 9px;
+    border-bottom: 1px solid {t['border']};
+    border-right: 1px solid {t['border']};
+    text-align: center;
+    white-space: nowrap;
+    cursor: pointer;
+    user-select: none;
+  }}
+  table.he thead th:last-child, table.he tbody td:last-child {{ border-right: none; }}
+  table.he thead tr.grp th.g-ce {{ background: {ce_hdr_bg}; color: {kpi_g}; }}
+  table.he thead tr.grp th.g-sp {{ background: {sp_hdr_bg}; color: {t['text']}; }}
+  table.he thead tr.grp th.g-pe {{ background: {pe_hdr_bg}; color: {kpi_r}; }}
+  table.he tbody td {{
+    padding: 5px 9px;
+    border-bottom: 1px solid {t['border']};
+    border-right: 1px solid {t['border']};
+    font-weight: 600;
+    font-size: 12.5px;
+    white-space: nowrap;
+    height: 31px;
+    cursor: default;
+  }}
+  table.he tbody td.td-hover {{ cursor: pointer; }}
+  table.he tbody td.td-div {{
+    border-right: 2px solid {"#475569" if is_dark else "#94a3b8"};
+  }}
+  table.he thead th.th-div {{
+    border-right: 2px solid {"#475569" if is_dark else "#94a3b8"};
+  }}
+  table.he tbody tr:last-child td {{ border-bottom: none; }}
+  table.he tbody tr:hover td {{ box-shadow: inset 0 0 0 9999px {row_hover}; }}
+  table.he tbody td.td-sr {{ text-align: center; opacity: 0.6; font-size: 11.5px; width: 38px; font-variant-numeric: tabular-nums; }}
+  table.he tbody td.td-num {{ text-align: right; font-variant-numeric: tabular-nums; }}
+  table.he tbody td.td-sym {{ text-align: left; font-weight: 800; }}
+  .sym-hover {{
+    border-bottom: 1px dotted rgba(100,116,139,0.55);
+    padding-bottom: 1px;
+  }}
+  th.sort-asc::after {{ content: " ▲"; font-size: 10px; opacity: 0.7; }}
+  th.sort-desc::after {{ content: " ▼"; font-size: 10px; opacity: 0.7; }}
+  table.he tbody td.td-tv {{ cursor: context-menu; }}
+  #he-ctx-menu {{
+    position: fixed;
+    display: none;
+    z-index: 10050;
+    min-width: 196px;
+    background: {"#0f172a" if is_dark else "#ffffff"};
+    color: {t['text']};
+    border: 1px solid {t['border']};
+    border-radius: 8px;
+    box-shadow: {"0 14px 36px rgba(0,0,0,0.55)" if is_dark else "0 12px 32px rgba(15,23,42,0.18)"};
+    padding: 5px;
+    font-size: 12px;
+  }}
+  #he-ctx-menu .ctx-hdr {{
+    padding: 4px 8px 6px;
+    margin-bottom: 3px;
+    border-bottom: 1px solid {t['border']};
+    font-weight: 800;
+    font-size: 11px;
+    opacity: 0.8;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }}
+  #he-ctx-menu a, #he-ctx-menu button {{
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    width: 100%;
+    padding: 6px 8px;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    color: {t['text']};
+    text-decoration: none;
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    text-align: left;
+    cursor: pointer;
+  }}
+  #he-ctx-menu a:hover, #he-ctx-menu button:hover {{
+    background: {"rgba(56,189,248,0.18)" if is_dark else "rgba(37,99,235,0.10)"};
+  }}
+  #he-popup {{
+    position: fixed;
+    display: none;
+    z-index: 9999;
+    padding: 4px;
+    border-radius: 8px;
+    background: {"#0f172a" if is_dark else "#ffffff"};
+    border: 1px solid {"#334155" if is_dark else "#cbd5e1"};
+    box-shadow: {"0 16px 40px rgba(0,0,0,0.6)" if is_dark else "0 14px 36px rgba(15,23,42,0.22)"};
+    pointer-events: none;
+    overflow: hidden;
+  }}
+  .he-row {{
+    display: flex;
+    flex-direction: row;
+    align-items: stretch;
+    gap: 0;
+  }}
+  .he-panel {{
+    position: relative;
+    line-height: 0;
+  }}
+  .he-panel + .he-panel {{
+    border-left: 1px solid {"#334155" if is_dark else "#cbd5e1"};
+  }}
+  .he-empty {{
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    padding: 14px;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.4;
+    color: {"#94a3b8" if is_dark else "#475569"};
+  }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <table class="he" id="hetbl">
+    <thead>
+      <tr class="grp">
+        <th rowspan="2" style="background:{hdr_bg};cursor:pointer;" data-col="0" data-type="num">Sr.</th>
+        <th colspan="{g_span}" class="g-ce th-div">📈 CE (Calls)</th>
+        <th colspan="{g_span}" class="g-sp th-div">🏢 SPOT (Equity)</th>
+        <th colspan="{g_span}" class="g-pe">📉 PE (Puts)</th>
+      </tr>
+      <tr class="sub">
+        {sub_hdr_html}
+      </tr>
+    </thead>
+    <tbody>{"".join(body_rows)}</tbody>
+  </table>
+</div>
+<div id="he-popup"></div>
+<div id="he-ctx-menu"></div>
+<script>
+(function() {{
+  const CHARTS = {charts_json};
+  const META = {meta_json};
+  const HC = {hc_cfg_json};
+  const popup = document.getElementById("he-popup");
+  const tbl = document.getElementById("hetbl");
+  const tbody = tbl.querySelector("tbody");
+
+  function esc(s) {{
+    return String(s).replace(/[&<>"']/g, function(c) {{
+      return {{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}}[c];
+    }});
+  }}
+  function fmtPx(v) {{
+    if (v === null || v === undefined || isNaN(v)) return "";
+    return Math.abs(v) >= 10000 ? v.toFixed(1) : v.toFixed(2);
+  }}
+  function fmtCompact(v) {{
+    if (v === null || v === undefined || isNaN(v)) return "0";
+    const av = Math.abs(v), pf = v < 0 ? "-" : "";
+    if (av >= 1e9) return pf + (av / 1e9).toFixed(2) + "B";
+    if (av >= 1e6) return pf + (av / 1e6).toFixed(2) + "M";
+    if (av >= 1e3) return pf + (av / 1e3).toFixed(1) + "K";
+    return pf + av.toFixed(0);
+  }}
+  function fmtRs(v) {{
+    if (v === null || v === undefined || isNaN(v)) return "";
+    return Math.abs(v) >= 0.05 ? v.toFixed(2) : v.toFixed(3);
+  }}
+  function placePills(items, yMin, yMax, pillH) {{
+    const arr = items.filter(function(it) {{ return it && isFinite(it.y); }}).map(function(it) {{
+      return {{ y: Math.max(yMin, Math.min(yMax, it.y)), adjY: Math.max(yMin, Math.min(yMax, it.y)), bg: it.bg, fg: it.fg || "#fff", txt: it.txt }};
+    }});
+    arr.sort(function(a, b) {{ return a.adjY - b.adjY; }});
+    for (let i = 1; i < arr.length; i++) {{
+      if (arr[i].adjY - arr[i - 1].adjY < pillH + 1) arr[i].adjY = arr[i - 1].adjY + pillH + 1;
+    }}
+    if (arr.length && arr[arr.length - 1].adjY > yMax) {{
+      const shift = arr[arr.length - 1].adjY - yMax;
+      for (let i = arr.length - 1; i >= 0; i--) {{
+        arr[i].adjY = Math.max(yMin, arr[i].adjY - shift);
+        if (i < arr.length - 1 && arr[i + 1].adjY - arr[i].adjY < pillH + 1) arr[i].adjY = Math.max(yMin, arr[i + 1].adjY - (pillH + 1));
+      }}
+    }}
+    return arr;
+  }}
+
+  function renderPanel(c, label, pctStr, pctPos, accentBg, pw) {{
+    const D = HC.dark;
+    const bg = D ? "#0f172a" : "#ffffff";
+    const grid = D ? "rgba(148,163,184,0.12)" : "rgba(15,23,42,0.065)";
+    const divCol = D ? "#334155" : "#cbd5e1";
+    const txtMain = D ? "#e2e8f0" : "#0f172a";
+    const txtMut = D ? "#94a3b8" : "#475569";
+    const dayCol = D ? "rgba(96,165,250,0.45)" : "rgba(37,99,235,0.48)";
+    const bullFill = D ? "#0f172a" : "#ffffff";
+    const bullEdge = D ? "#cbd5e1" : "#1e293b";
+    const bearFill = D ? "#94a3b8" : "#334155";
+    const stUp = D ? "rgba(34,197,94,0.78)" : "rgba(0,128,0,0.70)";
+    const stDn = D ? "rgba(220,38,38,0.82)" : "rgba(128,0,0,0.70)";
+    const stUpSolid = D ? "#22c55e" : "#008000";
+    const stDnSolid = D ? "#b91c1c" : "#800000";
+    const ltpCol = D ? "#e2e8f0" : "#0f172a";
+    const ltpFg = D ? "#0f172a" : "#ffffff";
+    const rsiCol = D ? "#a78bfa" : "#7c3aed";
+    const obvCol = D ? "#f87171" : "#ef4444";
+    const obvSmaCol = D ? "#38bdf8" : "#0ea5e9";
+    const rsCol = D ? "#94a3b8" : "#64748b";
+    const rsSmaCol = D ? "#60a5fa" : "#2563eb";
+
+    const lowerPanes = [];
+    if (HC.showRsi) lowerPanes.push("rsi");
+    if (HC.showObv) lowerPanes.push("obv");
+    if (HC.showRs) lowerPanes.push("rs");
+    const hdrH = 38;
+    const axW = pw < 300 ? 48 : 54;
+    const xH = 16;
+    const lpH = 48;
+    const gapH = 2;
+    const priceH = lowerPanes.length === 3 ? 215 : (lowerPanes.length === 2 ? 255 : (lowerPanes.length === 1 ? 290 : 325));
+    const svgH = hdrH + priceH + lowerPanes.length * (lpH + gapH) + xH;
+
+    if (!c || !c.bars || c.bars.length < 2) {{
+      return '<div class="he-panel he-empty" style="width:' + pw + 'px;height:' + svgH + 'px;">' +
+        '<div><div style="font-weight:800;margin-bottom:4px;color:' + txtMain + ';">' + esc(label) + '</div>' +
+        'No candle data loaded for ' + esc(HC.scanTf) + 'm</div></div>';
+    }}
+
+    const bars = c.bars;
+    const n = bars.length;
+    const leftPad = 3;
+    const plotW = pw - axW - leftPad - 2;
+    const step = plotW / n;
+    const cw = Math.max(1.8, Math.min(7, Math.floor(step * 0.65)));
+    const cx = function(i) {{ return leftPad + (i + 0.5) * step; }};
+
+    let pMin = Infinity, pMax = -Infinity;
+    for (let i = 0; i < n; i++) {{
+      const b = bars[i];
+      if (b[3] > pMax) pMax = b[3];
+      if (b[4] < pMin) pMin = b[4];
+      if (b[6] !== null && isFinite(b[6])) {{ if (b[6] > pMax) pMax = b[6]; if (b[6] < pMin) pMin = b[6]; }}
+      if (b[8] !== null && isFinite(b[8])) {{ if (b[8] > pMax) pMax = b[8]; if (b[8] < pMin) pMin = b[8]; }}
+    }}
+    if (!isFinite(pMin) || !isFinite(pMax) || pMax <= pMin) {{ pMin = bars[n - 1][5] * 0.99; pMax = bars[n - 1][5] * 1.01 || 1; }}
+    const pPad = (pMax - pMin) * 0.06;
+    pMin -= pPad; pMax += pPad;
+    const pyTop = hdrH + 3, pyBot = hdrH + priceH - 3;
+    const yP = function(v) {{ return pyTop + (pMax - v) / (pMax - pMin) * (pyBot - pyTop); }};
+
+    const parts = [];
+    parts.push('<svg xmlns="http://www.w3.org/2000/svg" width="' + pw + '" height="' + svgH + '" viewBox="0 0 ' + pw + ' ' + svgH + '" style="display:block;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;">');
+    parts.push('<rect x="0" y="0" width="' + pw + '" height="' + svgH + '" fill="' + bg + '"/>');
+    parts.push('<rect x="0" y="0" width="' + pw + '" height="' + hdrH + '" fill="' + accentBg + '"/>');
+
+    const last = bars[n - 1];
+    const pctCol = pctPos ? stUpSolid : stDnSolid;
+    const s1Bull = (c.s1 !== null) ? (last[5] > c.s1) : (c.d1 === -1);
+    const s3Bull = (c.s3 !== null) ? (last[5] > c.s3) : (c.d3 === -1);
+    parts.push('<text x="6" y="14" font-size="10" font-weight="800" fill="' + txtMain + '">' + esc(label) +
+      ' <tspan font-size="9" font-weight="600" fill="' + txtMut + '">· ' + esc(c.tf) + '</tspan>' +
+      '  <tspan font-size="9.5" font-weight="800" fill="' + pctCol + '">' + esc(pctStr) + '</tspan></text>');
+    parts.push('<text x="6" y="28" font-size="8.6" font-weight="600" fill="' + txtMut + '">' +
+      'C ' + fmtPx(last[5]) +
+      ' · ST(3) <tspan fill="' + (s3Bull ? stUpSolid : stDnSolid) + '" font-weight="700">' + (c.s3 !== null ? fmtPx(c.s3) : "—") + '</tspan>' +
+      ' · ST(1) <tspan fill="' + (s1Bull ? stUpSolid : stDnSolid) + '" font-weight="700">' + (c.s1 !== null ? fmtPx(c.s1) : "—") + '</tspan></text>');
+    parts.push('<line x1="0" y1="' + hdrH + '" x2="' + pw + '" y2="' + hdrH + '" stroke="' + divCol + '" stroke-width="0.9"/>');
+
+    for (let k = 0; k <= 4; k++) {{
+      const v = pMin + (pMax - pMin) * (k / 4);
+      const yy = yP(v);
+      if (yy < pyTop + 2 || yy > pyBot - 2) continue;
+      parts.push('<line x1="' + leftPad + '" y1="' + yy.toFixed(1) + '" x2="' + (leftPad + plotW) + '" y2="' + yy.toFixed(1) + '" stroke="' + grid + '" stroke-width="1"/>');
+      parts.push('<text x="' + (leftPad + plotW + 3) + '" y="' + (yy + 3).toFixed(1) + '" font-size="8.2" fill="' + txtMut + '">' + fmtPx(v) + '</text>');
+    }}
+    parts.push('<line x1="' + (leftPad + plotW) + '" y1="' + hdrH + '" x2="' + (leftPad + plotW) + '" y2="' + (svgH - xH) + '" stroke="' + divCol + '" stroke-width="0.8"/>');
+
+    const xBase = svgH - xH;
+    let lastTickX = -999;
+    const dayXs = [];
+    for (let i = 0; i < n; i++) {{
+      const x = cx(i);
+      if (bars[i][1]) {{
+        dayXs.push(x);
+        parts.push('<line x1="' + x.toFixed(1) + '" y1="' + hdrH + '" x2="' + x.toFixed(1) + '" y2="' + xBase + '" stroke="' + dayCol + '" stroke-width="1" stroke-dasharray="1.5 2.5"/>');
+        parts.push('<text x="' + x.toFixed(1) + '" y="' + (xBase + 11) + '" font-size="8.2" font-weight="800" text-anchor="middle" fill="' + txtMain + '">' + esc(bars[i][1]) + '</text>');
+      }}
+    }}
+    for (let i = 0; i < n; i++) {{
+      if (bars[i][1]) continue;
+      const x = cx(i);
+      if (x - lastTickX < 52) continue;
+      let tooClose = false;
+      for (let d = 0; d < dayXs.length; d++) {{ if (Math.abs(x - dayXs[d]) < 24) {{ tooClose = true; break; }} }}
+      if (tooClose) continue;
+      parts.push('<text x="' + x.toFixed(1) + '" y="' + (xBase + 11) + '" font-size="7.8" text-anchor="middle" fill="' + txtMut + '">' + esc(bars[i][0]) + '</text>');
+      lastTickX = x;
+    }}
+
+    if (HC.showCloud) {{
+      for (let i = 1; i < n; i++) {{
+        const a = bars[i - 1], b = bars[i];
+        if (a[6] === null || a[8] === null || b[6] === null || b[8] === null) continue;
+        let fillC;
+        if (b[7] === -1 && b[9] === -1) fillC = D ? "rgba(0,128,0,0.22)" : "rgba(0,128,0,0.15)";
+        else if (b[7] === 1 && b[9] === 1) fillC = D ? "rgba(255,0,0,0.20)" : "rgba(255,0,0,0.15)";
+        else fillC = D ? "rgba(128,128,128,0.18)" : "rgba(128,128,128,0.15)";
+        const x1 = cx(i - 1).toFixed(1), x2 = cx(i).toFixed(1);
+        parts.push('<polygon points="' + x1 + ',' + yP(a[6]).toFixed(1) + ' ' + x2 + ',' + yP(b[6]).toFixed(1) + ' ' + x2 + ',' + yP(b[8]).toFixed(1) + ' ' + x1 + ',' + yP(a[8]).toFixed(1) + '" fill="' + fillC + '"/>');
+      }}
+    }}
+
+    for (let i = 0; i < n; i++) {{
+      const b = bars[i], x = cx(i), isBull = b[5] >= b[2];
+      const yo = yP(b[2]), yc = yP(b[5]), yh = yP(b[3]), yl = yP(b[4]);
+      const bTop = Math.min(yo, yc), bH = Math.max(1.1, Math.abs(yo - yc));
+      const wickC = isBull ? bullEdge : bearFill;
+      parts.push('<line x1="' + x.toFixed(1) + '" y1="' + yh.toFixed(1) + '" x2="' + x.toFixed(1) + '" y2="' + yl.toFixed(1) + '" stroke="' + wickC + '" stroke-width="0.85"/>');
+      if (isBull) parts.push('<rect x="' + (x - cw / 2).toFixed(1) + '" y="' + bTop.toFixed(1) + '" width="' + cw + '" height="' + bH.toFixed(1) + '" fill="' + bullFill + '" stroke="' + bullEdge + '" stroke-width="0.85"/>');
+      else parts.push('<rect x="' + (x - cw / 2).toFixed(1) + '" y="' + bTop.toFixed(1) + '" width="' + cw + '" height="' + bH.toFixed(1) + '" fill="' + bearFill + '" stroke="' + bearFill + '" stroke-width="0.4"/>');
+    }}
+
+    function drawSt(valIdx) {{
+      for (let i = 1; i < n; i++) {{
+        const pv = bars[i - 1][valIdx], cv = bars[i][valIdx];
+        if (pv === null || cv === null || !isFinite(pv) || !isFinite(cv)) continue;
+        parts.push('<line x1="' + cx(i - 1).toFixed(1) + '" y1="' + yP(pv).toFixed(1) + '" x2="' + cx(i).toFixed(1) + '" y2="' + yP(cv).toFixed(1) + '" stroke="' + ((bars[i][5] > cv) ? stUp : stDn) + '" stroke-width="1"/>');
+      }}
+    }}
+    drawSt(8);
+    drawSt(6);
+
+    const yLtp = yP(last[5]);
+    if (HC.showPriceLine) {{
+      parts.push('<line x1="' + leftPad + '" y1="' + yLtp.toFixed(1) + '" x2="' + (leftPad + plotW) + '" y2="' + yLtp.toFixed(1) + '" stroke="' + ltpCol + '" stroke-width="0.85" stroke-dasharray="1.5 2"/>');
+    }}
+    const pPills = [{{ y: yLtp, bg: ltpCol, fg: ltpFg, txt: fmtPx(last[5]) }}];
+    if (c.s1 !== null) pPills.push({{ y: yP(c.s1), bg: s1Bull ? stUpSolid : stDnSolid, fg: "#fff", txt: fmtPx(c.s1) }});
+    if (c.s3 !== null) pPills.push({{ y: yP(c.s3), bg: s3Bull ? stUpSolid : stDnSolid, fg: "#fff", txt: fmtPx(c.s3) }});
+    const placedP = placePills(pPills, pyTop + 6, pyBot - 6, 12);
+    for (let i = 0; i < placedP.length; i++) {{
+      const p = placedP[i];
+      parts.push('<rect x="' + (leftPad + plotW + 1) + '" y="' + (p.adjY - 6).toFixed(1) + '" width="' + (axW - 2) + '" height="12" rx="2" fill="' + p.bg + '"/>');
+      parts.push('<text x="' + (leftPad + plotW + axW / 2) + '" y="' + (p.adjY + 2.8).toFixed(1) + '" font-size="8" font-weight="700" text-anchor="middle" fill="' + p.fg + '">' + esc(p.txt) + '</text>');
+    }}
+
+    let curY = hdrH + priceH;
+    for (let pi = 0; pi < lowerPanes.length; pi++) {{
+      const pType = lowerPanes[pi];
+      parts.push('<line x1="0" y1="' + curY + '" x2="' + pw + '" y2="' + curY + '" stroke="' + divCol + '" stroke-width="0.85"/>');
+      const pTop = curY + 12, pBot = curY + lpH - 3, pMidY = (pTop + pBot) / 2;
+      if (pType === "rsi") {{
+        let rMin = 28, rMax = 72;
+        for (let i = 0; i < n; i++) {{ const rv = bars[i][10]; if (rv !== null && isFinite(rv)) {{ if (rv < rMin) rMin = rv; if (rv > rMax) rMax = rv; }} }}
+        rMin -= 4; rMax += 4;
+        const yR = function(v) {{ return pTop + (rMax - v) / (rMax - rMin) * (pBot - pTop); }};
+        parts.push('<line x1="' + leftPad + '" y1="' + yR(50).toFixed(1) + '" x2="' + (leftPad + plotW) + '" y2="' + yR(50).toFixed(1) + '" stroke="' + txtMut + '" stroke-width="0.7" stroke-dasharray="3 3" opacity="0.6"/>');
+        let dR = "";
+        for (let i = 0; i < n; i++) {{ const rv = bars[i][10]; if (rv !== null && isFinite(rv)) dR += (dR ? "L" : "M") + cx(i).toFixed(1) + "," + yR(rv).toFixed(1); }}
+        if (dR) parts.push('<path d="' + dR + '" fill="none" stroke="' + rsiCol + '" stroke-width="1.1"/>');
+        parts.push('<text x="6" y="' + (curY + 9.5) + '" font-size="8" font-weight="600" fill="' + txtMut + '">RSI (21) <tspan fill="' + rsiCol + '" font-weight="700">' + c.rsi.toFixed(1) + '</tspan></text>');
+        const rp = placePills([{{ y: yR(c.rsi), bg: rsiCol, txt: c.rsi.toFixed(1) }}], pTop + 3, pBot - 2, 11);
+        if (rp.length) {{
+          parts.push('<rect x="' + (leftPad + plotW + 1) + '" y="' + (rp[0].adjY - 5.5).toFixed(1) + '" width="' + (axW - 2) + '" height="11" rx="2" fill="' + rp[0].bg + '"/>');
+          parts.push('<text x="' + (leftPad + plotW + axW / 2) + '" y="' + (rp[0].adjY + 2.8).toFixed(1) + '" font-size="7.8" font-weight="700" text-anchor="middle" fill="#fff">' + rp[0].txt + '</text>');
+        }}
+      }} else if (pType === "obv") {{
+        parts.push('<text x="6" y="' + (curY + 9.5) + '" font-size="8" font-weight="600" fill="' + txtMut + '">OBV <tspan fill="' + obvCol + '" font-weight="700">' + esc(c.obv_t) + '</tspan></text>');
+        if (!c.hv) {{
+          parts.push('<text x="' + (leftPad + plotW / 2) + '" y="' + (pMidY + 3) + '" font-size="8.2" text-anchor="middle" fill="' + txtMut + '">No volume</text>');
+        }} else {{
+          let oMin = Infinity, oMax = -Infinity;
+          for (let i = 0; i < n; i++) {{
+            const a = bars[i][11], b = bars[i][12];
+            if (a !== null && isFinite(a)) {{ if (a < oMin) oMin = a; if (a > oMax) oMax = a; }}
+            if (b !== null && isFinite(b)) {{ if (b < oMin) oMin = b; if (b > oMax) oMax = b; }}
+          }}
+          if (!isFinite(oMin) || oMax <= oMin) {{ oMin = -1; oMax = 1; }}
+          const oPad = (oMax - oMin) * 0.1; oMin -= oPad; oMax += oPad;
+          const yO = function(v) {{ return pTop + (oMax - v) / (oMax - oMin) * (pBot - pTop); }};
+          let dO = "", dS = "";
+          for (let i = 0; i < n; i++) {{
+            const a = bars[i][11], b = bars[i][12];
+            if (a !== null && isFinite(a)) dO += (dO ? "L" : "M") + cx(i).toFixed(1) + "," + yO(a).toFixed(1);
+            if (b !== null && isFinite(b)) dS += (dS ? "L" : "M") + cx(i).toFixed(1) + "," + yO(b).toFixed(1);
+          }}
+          if (dS) parts.push('<path d="' + dS + '" fill="none" stroke="' + obvSmaCol + '" stroke-width="1.05"/>');
+          if (dO) parts.push('<path d="' + dO + '" fill="none" stroke="' + obvCol + '" stroke-width="1"/>');
+          const lvO = bars[n - 1][11], lvS = bars[n - 1][12];
+          const op = placePills([
+            (lvO !== null && isFinite(lvO)) ? {{ y: yO(lvO), bg: obvCol, txt: fmtCompact(lvO) }} : null,
+            (lvS !== null && isFinite(lvS)) ? {{ y: yO(lvS), bg: obvSmaCol, txt: fmtCompact(lvS) }} : null,
+          ], pTop + 3, pBot - 2, 11);
+          for (let k = 0; k < op.length; k++) {{
+            parts.push('<rect x="' + (leftPad + plotW + 1) + '" y="' + (op[k].adjY - 5.5).toFixed(1) + '" width="' + (axW - 2) + '" height="11" rx="2" fill="' + op[k].bg + '"/>');
+            parts.push('<text x="' + (leftPad + plotW + axW / 2) + '" y="' + (op[k].adjY + 2.8).toFixed(1) + '" font-size="7.3" font-weight="700" text-anchor="middle" fill="#fff">' + esc(op[k].txt) + '</text>');
+          }}
+        }}
+      }} else if (pType === "rs") {{
+        let rMin = Infinity, rMax = -Infinity;
+        for (let i = 0; i < n; i++) {{
+          const a = bars[i][13], b = bars[i][14];
+          if (a !== null && isFinite(a)) {{ if (a < rMin) rMin = a; if (a > rMax) rMax = a; }}
+          if (b !== null && isFinite(b)) {{ if (b < rMin) rMin = b; if (b > rMax) rMax = b; }}
+        }}
+        if (!isFinite(rMin) || rMax <= rMin) {{ rMin = 0.99; rMax = 1.01; }}
+        const rPad = (rMax - rMin) * 0.1; rMin -= rPad; rMax += rPad;
+        const yS = function(v) {{ return pTop + (rMax - v) / (rMax - rMin) * (pBot - pTop); }};
+        let d1 = "", d2 = "";
+        for (let i = 0; i < n; i++) {{
+          const a = bars[i][13], b = bars[i][14];
+          if (a !== null && isFinite(a)) d1 += (d1 ? "L" : "M") + cx(i).toFixed(1) + "," + yS(a).toFixed(1);
+          if (b !== null && isFinite(b)) d2 += (d2 ? "L" : "M") + cx(i).toFixed(1) + "," + yS(b).toFixed(1);
+        }}
+        if (d2) parts.push('<path d="' + d2 + '" fill="none" stroke="' + rsSmaCol + '" stroke-width="1.05"/>');
+        if (d1) parts.push('<path d="' + d1 + '" fill="none" stroke="' + rsCol + '" stroke-width="1"/>');
+        parts.push('<text x="6" y="' + (curY + 9.5) + '" font-size="8" font-weight="600" fill="' + txtMut + '">RS <tspan fill="' + rsCol + '" font-weight="700">' + fmtRs(c.rs) + '</tspan></text>');
+        const sp = placePills([
+          {{ y: yS(c.rs), bg: rsCol, txt: fmtRs(c.rs) }},
+          {{ y: yS(c.rs50), bg: rsSmaCol, txt: fmtRs(c.rs50) }},
+        ], pTop + 3, pBot - 2, 11);
+        for (let k = 0; k < sp.length; k++) {{
+          parts.push('<rect x="' + (leftPad + plotW + 1) + '" y="' + (sp[k].adjY - 5.5).toFixed(1) + '" width="' + (axW - 2) + '" height="11" rx="2" fill="' + sp[k].bg + '"/>');
+          parts.push('<text x="' + (leftPad + plotW + axW / 2) + '" y="' + (sp[k].adjY + 2.8).toFixed(1) + '" font-size="7.6" font-weight="700" text-anchor="middle" fill="#fff">' + esc(sp[k].txt) + '</text>');
+        }}
+      }}
+      curY += lpH + gapH;
+    }}
+    parts.push('<line x1="0" y1="' + xBase + '" x2="' + pw + '" y2="' + xBase + '" stroke="' + divCol + '" stroke-width="0.85"/>');
+    parts.push('</svg>');
+    return '<div class="he-panel" style="width:' + pw + 'px;height:' + svgH + 'px;">' + parts.join("") + '</div>';
+  }}
+
+  function showPopup(rid, x, y) {{
+    const ch = CHARTS[rid], m = META[rid];
+    if (!ch || !m) return;
+    const vw = window.innerWidth;
+    const pw = Math.max(220, Math.min(HC.chartW, Math.floor((vw - 24) / 3)));
+    const ceBg = HC.dark ? "rgba(22,163,74,0.14)" : "rgba(22,163,74,0.08)";
+    const spBg = HC.dark ? "rgba(56,189,248,0.14)" : "rgba(37,99,235,0.07)";
+    const peBg = HC.dark ? "rgba(220,38,38,0.14)" : "rgba(220,38,38,0.08)";
+    popup.innerHTML = '<div class="he-row">' +
+      renderPanel(ch.ce, m.ceLbl, m.cePct, m.cePctPos, ceBg, pw) +
+      renderPanel(ch.sp, m.spLbl, m.spPct, m.spPctPos, spBg, pw) +
+      renderPanel(ch.pe, m.peLbl, m.pePct, m.pePctPos, peBg, pw) +
+      '</div>';
+    popup.style.display = "block";
+    movePopup(x, y);
+  }}
+  function movePopup(x, y) {{
+    const pw = popup.offsetWidth || 720, ph = popup.offsetHeight || 420;
+    const vw = window.innerWidth, vh = window.innerHeight;
+    const left = Math.max(4, Math.min(vw - pw - 4, Math.floor((vw - pw) / 2)));
+    let top = y + 20;
+    if (top + ph > vh - 6) top = y - ph - 14;
+    if (top < 6) top = Math.max(4, Math.floor((vh - ph) / 2));
+    popup.style.left = left + "px";
+    popup.style.top = top + "px";
+  }}
+
+  tbody.addEventListener("mouseover", function(e) {{
+    const td = e.target.closest("td.td-hover");
+    if (!td) return;
+    showPopup(td.getAttribute("data-rid"), e.clientX, e.clientY);
+  }});
+  tbody.addEventListener("mousemove", function(e) {{
+    const td = e.target.closest("td.td-hover");
+    if (!td) {{ popup.style.display = "none"; return; }}
+    if (popup.style.display === "block") movePopup(e.clientX, e.clientY);
+  }});
+  tbody.addEventListener("mouseout", function(e) {{
+    const td = e.target.closest("td.td-hover");
+    if (!td) return;
+    if (!td.contains(e.relatedTarget)) popup.style.display = "none";
+  }});
+  tbody.addEventListener("mouseleave", function() {{ popup.style.display = "none"; }});
+
+  const heCtx = document.getElementById("he-ctx-menu");
+  function hideHeCtx() {{ heCtx.style.display = "none"; }}
+  tbody.addEventListener("contextmenu", function(e) {{
+    const td = e.target.closest("td.td-tv");
+    if (!td) return;
+    const sym = String(td.getAttribute("data-tv") || td.textContent || "").trim().replace(/,+$/, "").trim();
+    if (!sym || sym === "—") return;
+    e.preventDefault();
+    e.stopPropagation();
+    popup.style.display = "none";
+    const chartUrl = "https://in.tradingview.com/chart/?symbol=" + encodeURIComponent(sym) + "&interval=" + encodeURIComponent(HC.scanTf);
+    heCtx.innerHTML =
+      '<div class="ctx-hdr">' + esc(sym) + '</div>' +
+      '<a href="' + chartUrl + '" target="_blank" rel="noopener noreferrer" data-ctx-close="1">📈 Open Chart (' + esc(HC.scanTf) + ')</a>' +
+      '<button type="button" data-ctx-copy="' + esc(sym) + '">📋 Copy Ticker</button>';
+    heCtx.style.display = "block";
+    const mw = heCtx.offsetWidth || 205, mh = heCtx.offsetHeight || 95;
+    let left = e.clientX + 4, top = e.clientY + 4;
+    if (left + mw > window.innerWidth - 6) left = Math.max(6, e.clientX - mw - 4);
+    if (top + mh > window.innerHeight - 6) top = Math.max(6, e.clientY - mh - 4);
+    heCtx.style.left = left + "px";
+    heCtx.style.top = top + "px";
+  }});
+  heCtx.addEventListener("click", function(e) {{
+    const btn = e.target.closest("[data-ctx-copy]");
+    if (btn) {{
+      const ta = document.createElement("textarea");
+      ta.value = btn.getAttribute("data-ctx-copy") || "";
+      ta.style.position = "fixed"; ta.style.opacity = "0";
+      document.body.appendChild(ta); ta.focus(); ta.select();
+      try {{ document.execCommand("copy"); }} catch (_) {{}}
+      document.body.removeChild(ta);
+      hideHeCtx();
+      return;
+    }}
+    if (e.target.closest("[data-ctx-close]")) setTimeout(hideHeCtx, 30);
+  }});
+  document.addEventListener("mousedown", function(e) {{ if (!heCtx.contains(e.target)) hideHeCtx(); }});
+  document.addEventListener("keydown", function(e) {{ if (e.key === "Escape") hideHeCtx(); }});
+  document.querySelector(".wrap").addEventListener("scroll", hideHeCtx);
+
+  let sortCol = -1, sortAsc = false;
+  tbl.querySelectorAll("thead th[data-col]").forEach(function(th) {{
+    th.addEventListener("click", function() {{
+      const col = parseInt(th.getAttribute("data-col"), 10);
+      const isNum = th.getAttribute("data-type") === "num";
+      if (sortCol === col) sortAsc = !sortAsc;
+      else {{ sortCol = col; sortAsc = !isNum; }}
+      tbl.querySelectorAll("thead th").forEach(function(h) {{ h.classList.remove("sort-asc", "sort-desc"); }});
+      th.classList.add(sortAsc ? "sort-asc" : "sort-desc");
+      const rows = Array.from(tbody.querySelectorAll("tr"));
+      rows.sort(function(a, b) {{
+        const av = a.children[col].getAttribute("data-val") || "";
+        const bv = b.children[col].getAttribute("data-val") || "";
+        if (isNum) {{
+          const an = av === "" ? -Infinity : parseFloat(av);
+          const bn = bv === "" ? -Infinity : parseFloat(bv);
+          return sortAsc ? (an - bn) : (bn - an);
+        }}
+        return sortAsc ? av.localeCompare(bv) : bv.localeCompare(av);
+      }});
+      rows.forEach(function(r, idx) {{
+        r.children[0].textContent = String(idx + 1);
+        r.children[0].setAttribute("data-val", String(idx + 1));
+        tbody.appendChild(r);
+      }});
+    }});
+  }});
+}})();
+</script>
+</body>
+</html>"""
+
+    st.iframe(html_doc, width="stretch", height=iframe_h)
+
+
+with st.container(key="qt_tabs_refresh_bar"):
+    if st.button(
+        "🔄 Refresh",
+        key="qt_hover_refresh_btn",
+        help="Refresh live LTP, candles & hover charts across Options, Spot, and HawkEye.",
+    ):
+        st.session_state.pop("_hc_cache", None)
+        st.session_state.pop("_vt_htf_metrics_cache", None)
+        st.session_state.pop("_vt_htf_cache", None)
+        st.session_state["force_refresh_qt"] = True
+        st.rerun()
+
+tab_fo, tab_eq, tab_he = st.tabs(
+    ["⚡ Options", "📈 Spot", "🦅 HawkEye"],
     key="main_section_tabs",
     on_change="rerun",
 )
-is_options_tab = (st.session_state.get("main_section_tabs") or "⚡ Options") == "⚡ Options"
-sf = render_filter_sidebar(show_options_controls=is_options_tab)
+_active_tab = st.session_state.get("main_section_tabs") or "⚡ Options"
+is_options_tab = _active_tab == "⚡ Options"
+is_eq_tab = _active_tab == "📈 Spot"
+is_he_tab = _active_tab == "🦅 HawkEye"
+_active_seg = "fo" if is_options_tab else ("eq" if is_eq_tab else "he")
+sf = render_filter_sidebar(show_options_controls=(is_options_tab or is_he_tab), active_segment=_active_seg)
 
 # If user just changed TF / BO period / Back Days in sidebar, refresh benchmark immediately
 new_max_bd = max(int(sf["cr_back_days"]), int(sf["st_cr_back_days"]))
@@ -3671,8 +4592,8 @@ if (use_candles and access_token) and (
     )
 
 with tab_eq:
-    if is_options_tab:
-        st.caption("Open the **📈 Spot & Indices** tab to load Spot & Indices.")
+    if not is_eq_tab:
+        st.caption("Open the **📈 Spot** tab to load Spot & Indices.")
     else:
         @st.fragment(run_every=run_every)
         def render_eq_tab() -> None:
@@ -3680,7 +4601,10 @@ with tab_eq:
             should_fetch = force_refresh or (not outer_ran) or (not st.session_state.get("_eq_loaded_once", False))
             st.session_state["_eq_loaded_once"] = True
 
-            cur_sf = st.session_state.get("qt_filters", dict(DEFAULT_FILTERS))
+            cur_sf = dict(st.session_state.get("qt_filters", dict(DEFAULT_FILTERS)))
+            cur_sf["chk_tv"] = bool(cur_sf.get("eq_chk_tv", False))
+            cur_sf["chk_tp"] = bool(cur_sf.get("eq_chk_tp", False))
+            cur_sf["chk_broker"] = bool(cur_sf.get("eq_chk_broker", False))
             cur_max_bd = max(int(cur_sf["cr_back_days"]), int(cur_sf["st_cr_back_days"]))
             df_bench_live = (
                 _ensure_benchmark_candles(
@@ -3729,7 +4653,7 @@ with tab_eq:
                     stock_syms = _get_all_fo_stock_symbols(fo_json_df)
                     scope_label = "All Spot"
 
-                stock_insts = resolve_stock_instruments(stock_syms, eq_df)
+                stock_insts = resolve_stock_instruments(stock_syms, eq_df, idx_df)
                 df_stocks = run_equity_index_scan(
                     stock_insts, cur_sf, api_provider, access_token, ws_creds,
                     use_candles=use_candles, cm_ohlc_map=cm_ohlc_map, df_bench=df_bench_live,
@@ -3789,6 +4713,30 @@ with tab_eq:
                     use_candles=use_candles, cm_ohlc_map={}, df_bench=df_bench_live,
                     fetch_live=should_fetch, cache_label="indices",
                 )
+                loaded_idx_c = st.session_state.get("_candles_indices", {})
+                missing_idx = [i for i in idx_insts if i["symbol"] not in loaded_idx_c]
+                if missing_idx and access_token:
+                    ic1, ic2 = st.columns([3.8, 2.2], vertical_alignment="center")
+                    ic1.caption(
+                        f"Indices loaded: **{len(idx_insts) - len(missing_idx)}/{len(idx_insts)}** · "
+                        f"Missing candles: {', '.join(i['symbol'] for i in missing_idx[:6])}"
+                        + ("..." if len(missing_idx) > 6 else "")
+                    )
+                    if ic2.button(
+                        f"⚡ Retry Missing Indices ({len(missing_idx)})",
+                        key="idx_retry_candles_btn",
+                        use_container_width=True,
+                    ):
+                        bd_max_i = max(int(cur_sf["cr_back_days"]), int(cur_sf["st_cr_back_days"]))
+                        merged_ic = dict(loaded_idx_c)
+                        fetched_ic = fetch_candles_batch(
+                            missing_idx, access_token, provider=api_provider,
+                            scan_tf=cur_sf["scan_tf"], bo_mode=cur_sf["bo_period"], max_back_days=bd_max_i,
+                            use_disk_cache=False,
+                        )
+                        merged_ic.update(fetched_ic)
+                        st.session_state["_candles_indices"] = merged_ic
+                        st.rerun()
                 if not cur_sf["show_stock_tb"] and not df_idx.empty:
                     _render_kpis(df_idx, idx_sf, scope_label="Sector Indices")
 
@@ -3864,8 +4812,14 @@ with tab_fo:
                 should_fetch_fo = force_refresh or (not outer_ran_fo) or (not st.session_state.get("_fo_loaded_once", False))
                 st.session_state["_fo_loaded_once"] = True
 
-                cur_sf = st.session_state.get("qt_filters", dict(DEFAULT_FILTERS))
-                fo_sf = dict(cur_sf, use_ltp_flt=False)
+                cur_sf = dict(st.session_state.get("qt_filters", dict(DEFAULT_FILTERS)))
+                fo_sf = dict(
+                    cur_sf,
+                    use_ltp_flt=False,
+                    chk_tv=bool(cur_sf.get("fo_chk_tv", False)),
+                    chk_tp=bool(cur_sf.get("fo_chk_tp", False)),
+                    chk_broker=bool(cur_sf.get("fo_chk_broker", False)),
+                )
                 cur_max_bd = max(int(fo_sf["cr_back_days"]), int(fo_sf["st_cr_back_days"]))
                 df_bench_live = (
                     _ensure_benchmark_candles(
@@ -4011,3 +4965,183 @@ with tab_fo:
                     )
 
             render_fo_tab()
+
+# =====================================================================
+# TAB 3: 🦅 HawkEye (CE | SPOT | PE)
+# =====================================================================
+with tab_he:
+    if not is_he_tab:
+        st.caption("Open the **🦅 HawkEye** tab to compare CE, SPOT & PE charts side by side.")
+    elif not os.path.exists(FILES["FO_Bhavcopy"]):
+        st.info("Fetch or upload '2. Options Bhavcopy (F&O)' in the sidebar to use HawkEye.")
+    else:
+        st.caption("Hover **Symbol**, **CE Strike**, or **PE Strike** to inspect **CE | SPOT | PE** charts together in one frame. Use **Hover Chart Settings** in the right sidebar to toggle `ST Fill Cloud`, `RSI`, `OBV`, `RS`, `Candles Shown`, and `Chart Width`.")
+        strike_file_he = FILES["Strike_Selection"] if os.path.exists(FILES["Strike_Selection"]) else None
+        df_fo_he, _, _ = process_fo_bhavcopy(
+            FILES["FO_Bhavcopy"], fo_json_df,
+            target_expiry_index=target_expiry_idx,
+            strike_bhav_file=strike_file_he,
+            prev_bhav_file=None,
+            bo_mode=sf["bo_period"],
+        )
+        if df_fo_he.empty:
+            st.warning("No ATM option rows matched between F&O Bhavcopy and NSE.json.")
+        else:
+            @st.fragment(run_every=run_every)
+            def render_hawkeye_tab() -> None:
+                outer_ran_he = st.session_state.pop("_outer_ran_he", False)
+                should_fetch_he = force_refresh or (not outer_ran_he) or (not st.session_state.get("_he_loaded_once", False))
+                st.session_state["_he_loaded_once"] = True
+
+                cur_sf = st.session_state.get("qt_filters", dict(DEFAULT_FILTERS))
+                he_sf = dict(cur_sf, use_ltp_flt=False)
+                cur_max_bd = max(int(he_sf["cr_back_days"]), int(he_sf["st_cr_back_days"]))
+                df_bench_live = (
+                    _ensure_benchmark_candles(
+                        bench_inst, api_provider, access_token,
+                        scan_tf=he_sf["scan_tf"], bo_period=he_sf["bo_period"],
+                        max_back_days=cur_max_bd, force_fetch=should_fetch_he,
+                    )
+                    if (use_candles and access_token)
+                    else df_bench_scan
+                )
+
+                if he_sf.get("use_stock_group", False):
+                    _he_opts = ["All F&O", "Selected Group"]
+                    _he_saved = st.session_state.get("_he_scope_choice", "Selected Group")
+                    he_scope = st.radio(
+                        "HawkEye Scope",
+                        options=_he_opts,
+                        index=_he_opts.index(_he_saved) if _he_saved in _he_opts else 1,
+                        horizontal=True,
+                        format_func=lambda x: f"Selected Group ({he_sf['group_sel']})" if x == "Selected Group" else x,
+                        on_change=lambda: st.session_state.__setitem__("_he_scope_choice", st.session_state.get("he_scope_radio_grp", "Selected Group")),
+                        key="he_scope_radio_grp",
+                        label_visibility="collapsed",
+                    )
+                else:
+                    he_scope = "All F&O"
+
+                scoped_fo = df_fo_he.copy()
+                if he_scope == "Selected Group" and he_sf["group_sel"] != "All Groups":
+                    grp_syms = set(_get_group_symbols(he_sf["group_sel"]))
+                    scoped_fo = scoped_fo[scoped_fo["Symbol"].isin(grp_syms)].copy()
+                ms_raw = str(he_sf.get("min_strike", "")).strip()
+                if ms_raw and "StrikePrice" in scoped_fo.columns:
+                    try:
+                        scoped_fo = scoped_fo[scoped_fo["StrikePrice"] >= float(ms_raw)]
+                    except ValueError:
+                        pass
+                ml_raw = str(he_sf.get("max_lot", "")).strip()
+                if ml_raw and "Lot Size" in scoped_fo.columns:
+                    try:
+                        scoped_fo = scoped_fo[scoped_fo["Lot Size"] <= float(ml_raw)]
+                    except ValueError:
+                        pass
+                q_search = str(he_sf.get("search", "") or "").strip().upper()
+                if q_search:
+                    scoped_fo = scoped_fo[scoped_fo["Symbol"].astype(str).str.upper().str.contains(q_search, na=False)].copy()
+
+                if scoped_fo.empty:
+                    st.info("No F&O symbols match the current filters.")
+                    return
+
+                if not access_token:
+                    st.warning(
+                        f"🔐 Not logged in for today ({get_ist_now().strftime('%Y-%m-%d')}) — showing Bhavcopy EOD `% CHG`. "
+                        f"Log in with **{api_provider}** in the left sidebar to load live CE / SPOT / PE hover charts."
+                    )
+
+                # 1) Load CE / PE data (reuses _fo_candles cache!)
+                df_fo_res = run_fo_qtrend_scan(
+                    scoped_fo, he_sf, api_provider, access_token, ws_creds,
+                    use_candles=use_candles, df_bench=df_bench_live,
+                    fetch_live=should_fetch_he,
+                    auto_fetch_candles=True,
+                )
+                # 2) Load Spot data for the same underlying symbols (reuses _candles_stocks cache!)
+                he_syms = sorted(scoped_fo["Symbol"].dropna().unique().tolist())
+                he_spot_insts = resolve_stock_instruments(he_syms, eq_df, idx_df)
+                cm_ohlc_he = extract_cm_ohlc_from_bhavcopy(FILES["CM_Bhavcopy"], bo_mode=he_sf["bo_period"])
+                df_sp_res = run_equity_index_scan(
+                    he_spot_insts, he_sf, api_provider, access_token, ws_creds,
+                    use_candles=use_candles, cm_ohlc_map=cm_ohlc_he, df_bench=df_bench_live,
+                    fetch_live=should_fetch_he, cache_label="stocks",
+                    auto_fetch_candles=True,
+                )
+
+                key_field = _key_field(api_provider)
+                fo_c_map = st.session_state.get("_fo_candles", {})
+                sp_c_map = st.session_state.get("_candles_stocks", {})
+
+                ce_by_sym: Dict[str, Dict[str, Any]] = {}
+                pe_by_sym: Dict[str, Dict[str, Any]] = {}
+                if not df_fo_res.empty:
+                    for rec in df_fo_res.to_dict("records"):
+                        sym = str(rec.get("Symbol", ""))
+                        if not sym:
+                            continue
+                        if rec.get("OptionType") == "CE":
+                            ce_by_sym[sym] = rec
+                        elif rec.get("OptionType") == "PE":
+                            pe_by_sym[sym] = rec
+
+                sp_by_sym: Dict[str, Dict[str, Any]] = {}
+                if not df_sp_res.empty:
+                    for rec in df_sp_res.to_dict("records"):
+                        sym = str(rec.get("Symbol", ""))
+                        if sym:
+                            sp_by_sym[sym] = rec
+
+                combined: List[Dict[str, Any]] = []
+                ce_ld = sp_ld = pe_ld = 0
+                for sym in he_syms:
+                    ce_r = ce_by_sym.get(sym, {})
+                    pe_r = pe_by_sym.get(sym, {})
+                    sp_r = sp_by_sym.get(sym, {})
+                    ce_k = str(ce_r.get(key_field, "") or "")
+                    pe_k = str(pe_r.get(key_field, "") or "")
+                    if ce_k and ce_k in fo_c_map:
+                        ce_ld += 1
+                    if sym in sp_c_map:
+                        sp_ld += 1
+                    if pe_k and pe_k in fo_c_map:
+                        pe_ld += 1
+                    combined.append({
+                        "sym": sym,
+                        "ce_key": ce_k,
+                        "ce_strike": ce_r.get("StrikePrice"),
+                        "ce_ltp": ce_r.get("LTP"),
+                        "ce_pct": ce_r.get("% CHG"),
+                        "ce_tv": str(ce_r.get("Tradingview Scrip", "") or ""),
+                        "ce_tp": str(ce_r.get("Trade Point Scrip", "") or ""),
+                        "ce_brk": str(ce_r.get("Broker Scrip", "") or ""),
+                        "sp_ltp": sp_r.get("LTP"),
+                        "sp_pct": sp_r.get("% CHG"),
+                        "sp_tv": str(sp_r.get("Tradingview Scrip", f"NSE:{sym},") or f"NSE:{sym},"),
+                        "sp_tp": str(sp_r.get("Trade Point Scrip", f"{sym}-EQ") or f"{sym}-EQ"),
+                        "sp_brk": str(sp_r.get("Broker Scrip", f"{sym} EQ") or f"{sym} EQ"),
+                        "pe_key": pe_k,
+                        "pe_strike": pe_r.get("StrikePrice"),
+                        "pe_ltp": pe_r.get("LTP"),
+                        "pe_pct": pe_r.get("% CHG"),
+                        "pe_tv": str(pe_r.get("Tradingview Scrip", "") or ""),
+                        "pe_tp": str(pe_r.get("Trade Point Scrip", "") or ""),
+                        "pe_brk": str(pe_r.get("Broker Scrip", "") or ""),
+                    })
+
+                sort_opt = str(cur_sf.get("sort_by", "Percentage"))
+                if sort_opt == "Alphabetical":
+                    combined.sort(key=lambda r: r["sym"])
+                elif sort_opt == "Price":
+                    combined.sort(key=lambda r: float(r["sp_ltp"]) if (r["sp_ltp"] is not None and not np.isnan(r["sp_ltp"])) else -1e18, reverse=True)
+                else:
+                    combined.sort(key=lambda r: float(r["sp_pct"]) if (r["sp_pct"] is not None and not np.isnan(r["sp_pct"])) else -1e18, reverse=True)
+
+                st.caption(
+                    f"Symbols: **{len(combined)}** · TF: **{he_sf['scan_tf']}** · "
+                    f"Loaded — CE: **{ce_ld}/{len(combined)}** · SPOT: **{sp_ld}/{len(combined)}** · PE: **{pe_ld}/{len(combined)}**"
+                )
+                _render_hawkeye_table(combined, cur_sf, df_bench_live, fo_c_map, sp_c_map)
+
+            render_hawkeye_tab()

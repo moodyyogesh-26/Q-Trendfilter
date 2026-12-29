@@ -144,20 +144,22 @@ SYMBOL_ALIASES: Dict[str, List[str]] = {
 # =====================================================================
 # PINE SCRIPT v6 INDICATOR MATH (Exact Wilder RMA, ATR, ST, RSI, OBV, RS)
 # =====================================================================
+import math
+
+
 def compute_rma(values: np.ndarray, length: int) -> np.ndarray:
-    """TradingView ta.rma (Wilder's moving average, SMA-seeded)."""
+    """TradingView ta.rma (Wilder's moving average, SMA-seeded) using fast Python float loop."""
     n = len(values)
     out = np.full(n, np.nan, dtype=float)
     if n < length or length <= 0:
         return out
 
-    # Find first window with length valid values
-    alpha = 1.0 / float(length)
-    valid = ~np.isnan(values)
+    vals = values.tolist()
     run = 0
     seed_idx = -1
+    isnan = math.isnan
     for i in range(n):
-        if valid[i]:
+        if not isnan(vals[i]):
             run += 1
             if run == length:
                 seed_idx = i
@@ -168,14 +170,20 @@ def compute_rma(values: np.ndarray, length: int) -> np.ndarray:
     if seed_idx == -1:
         return out
 
-    out[seed_idx] = float(np.mean(values[seed_idx - length + 1 : seed_idx + 1]))
+    alpha = 1.0 / float(length)
+    one_m_a = 1.0 - alpha
+    res = [math.nan] * n
+    s = 0.0
+    for j in range(seed_idx - length + 1, seed_idx + 1):
+        s += vals[j]
+    prev = s / float(length)
+    res[seed_idx] = prev
     for i in range(seed_idx + 1, n):
-        v = values[i]
-        if np.isnan(v):
-            out[i] = out[i - 1]
-        else:
-            out[i] = alpha * v + (1.0 - alpha) * out[i - 1]
-    return out
+        v = vals[i]
+        if not isnan(v):
+            prev = alpha * v + one_m_a * prev
+        res[i] = prev
+    return np.asarray(res, dtype=float)
 
 
 def compute_atr(high: np.ndarray, low: np.ndarray, close: np.ndarray, length: int = ST_LEN) -> np.ndarray:
@@ -193,6 +201,54 @@ def compute_atr(high: np.ndarray, low: np.ndarray, close: np.ndarray, length: in
     return compute_rma(tr, length)
 
 
+def _compute_supertrend_from_atr(
+    hl2: np.ndarray, close: np.ndarray, atr: np.ndarray, factor: float
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Fast pure-Python float-list ta.supertrend using precomputed ATR."""
+    n = len(close)
+    if n == 0:
+        return np.array([], dtype=float), np.array([], dtype=int)
+    atr_l = atr.tolist()
+    bu_l = (hl2 + factor * atr).tolist()
+    bl_l = (hl2 - factor * atr).tolist()
+    c_l = close.tolist()
+    isnan = math.isnan
+
+    st_l = [math.nan] * n
+    dir_l = [1] * n
+    prev_ub = math.nan
+    prev_lb = math.nan
+    prev_dir = 1
+    seeded = False
+
+    for i in range(n):
+        if isnan(atr_l[i]):
+            dir_l[i] = prev_dir
+            continue
+        bu = bu_l[i]
+        bl = bl_l[i]
+        if not seeded:
+            prev_ub = bu
+            prev_lb = bl
+            prev_dir = 1
+            seeded = True
+        else:
+            prev_c = c_l[i - 1]
+            ub = bu if (bu < prev_ub or prev_c > prev_ub) else prev_ub
+            lb = bl if (bl > prev_lb or prev_c < prev_lb) else prev_lb
+            ci = c_l[i]
+            if prev_dir == -1 and ci < lb:
+                prev_dir = 1
+            elif prev_dir == 1 and ci > ub:
+                prev_dir = -1
+            prev_ub = ub
+            prev_lb = lb
+        dir_l[i] = prev_dir
+        st_l[i] = prev_lb if prev_dir == -1 else prev_ub
+
+    return np.asarray(st_l, dtype=float), np.asarray(dir_l, dtype=int)
+
+
 def compute_supertrend(
     high: np.ndarray, low: np.ndarray, close: np.ndarray, factor: float, atr_period: int = ST_LEN
 ) -> Tuple[np.ndarray, np.ndarray]:
@@ -203,53 +259,11 @@ def compute_supertrend(
       - direction ==  1 means DOWNTREND / BEAR (price below Supertrend)
     """
     n = len(close)
-    st_val = np.full(n, np.nan, dtype=float)
-    direction = np.ones(n, dtype=int)  # 1 = bear default (mirrors Pine)
     if n == 0:
-        return st_val, direction
-
+        return np.full(0, np.nan, dtype=float), np.ones(0, dtype=int)
     atr = compute_atr(high, low, close, atr_period)
-    hl2 = (high + low) / 2.0
-    basic_ub = hl2 + factor * atr
-    basic_lb = hl2 - factor * atr
-
-    final_ub = np.full(n, np.nan, dtype=float)
-    final_lb = np.full(n, np.nan, dtype=float)
-
-    for i in range(n):
-        if np.isnan(atr[i]):
-            if i > 0:
-                direction[i] = direction[i - 1]
-            continue
-
-        bu = basic_ub[i]
-        bl = basic_lb[i]
-
-        if i == 0 or np.isnan(final_ub[i - 1]):
-            final_ub[i] = bu
-            final_lb[i] = bl
-            direction[i] = 1
-        else:
-            prev_ub = final_ub[i - 1]
-            prev_lb = final_lb[i - 1]
-            prev_c = close[i - 1]
-
-            # Pine: upperBand := upperBand < prevUpperBand or close[1] > prevUpperBand ? upperBand : prevUpperBand
-            final_ub[i] = bu if (bu < prev_ub or prev_c > prev_ub) else prev_ub
-            # Pine: lowerBand := lowerBand > prevLowerBand or close[1] < prevLowerBand ? lowerBand : prevLowerBand
-            final_lb[i] = bl if (bl > prev_lb or prev_c < prev_lb) else prev_lb
-
-            prev_dir = direction[i - 1]
-            if prev_dir == -1 and close[i] < final_lb[i]:
-                direction[i] = 1
-            elif prev_dir == 1 and close[i] > final_ub[i]:
-                direction[i] = -1
-            else:
-                direction[i] = prev_dir
-
-        st_val[i] = final_lb[i] if direction[i] == -1 else final_ub[i]
-
-    return st_val, direction
+    hl2 = (high + low) * 0.5
+    return _compute_supertrend_from_atr(hl2, close, atr, factor)
 
 
 def compute_rsi(close: np.ndarray, length: int = RSI_LEN) -> np.ndarray:
@@ -1051,48 +1065,63 @@ def build_hover_chart_data(
     tf_label: str = "5",
     max_bars: int = 65,
     live_ltp: Optional[float] = None,
+    now_ist: Optional[datetime] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Build compact OHLCV + Dual ST + RSI(21) + OBV(50) + RS(50) payload for SVG hover charts."""
+    """Fast compact OHLCV + Dual ST + RSI(21) + OBV(50) + RS(50) payload for SVG hover charts."""
     if df_in is None or df_in.empty:
         return None
 
-    o_arr = df_in["open"].to_numpy(dtype=float)
-    h_arr = df_in["high"].to_numpy(dtype=float)
-    l_arr = df_in["low"].to_numpy(dtype=float)
-    c_arr = df_in["close"].to_numpy(dtype=float)
-    v_arr = df_in["volume"].to_numpy(dtype=float) if "volume" in df_in.columns else np.zeros(len(c_arr), dtype=float)
-    ts_ser = df_in["timestamp"]
-    n = len(c_arr)
-    if n < 2:
+    c_full = df_in["close"].to_numpy(dtype=float)
+    n_full = len(c_full)
+    if n_full < 2:
         return None
+    v_full = df_in["volume"].to_numpy(dtype=float) if "volume" in df_in.columns else np.zeros(n_full, dtype=float)
+    ts_ser = df_in["timestamp"]
 
-    # Apply live LTP only when forming bar matches today's IST date during market hours
-    now_ist = datetime.now(IST)
+    if now_ist is None:
+        now_ist = datetime.now(IST)
     last_dt = ts_ser.iloc[-1]
     last_date = last_dt.date() if hasattr(last_dt, "date") else None
-    if (
+    apply_live = (
         live_ltp is not None
         and live_ltp > 0
         and _is_market_hours_ist(now_ist)
         and last_date == now_ist.date()
-    ):
+    )
+    if apply_live:
+        c_full = c_full.copy()
+        c_full[-1] = float(live_ltp)
+
+    # Vectorized OBV on full history so raw OBV matches table & TradingView identically
+    obv_full, obv_sma_full, has_vol = compute_obv(c_full, v_full)
+
+    # Trim tail warmup window for fast ST(10), RSI(21), RS(50) computation (~5x-10x faster!)
+    mb = int(max_bars)
+    w_start = max(0, n_full - (mb + 160))
+    o_arr = df_in["open"].to_numpy(dtype=float)[w_start:]
+    h_arr = df_in["high"].to_numpy(dtype=float)[w_start:]
+    l_arr = df_in["low"].to_numpy(dtype=float)[w_start:]
+    c_arr = c_full[w_start:]
+    if apply_live:
         lp = float(live_ltp)
-        c_arr = c_arr.copy()
         h_arr = h_arr.copy()
         l_arr = l_arr.copy()
-        c_arr[-1] = lp
         if lp > h_arr[-1]:
             h_arr[-1] = lp
         if lp < l_arr[-1]:
             l_arr[-1] = lp
+    n = len(c_arr)
 
-    st1_val, st1_dir = compute_supertrend(h_arr, l_arr, c_arr, ST_MULT_FAST, ST_LEN)
-    st3_val, st3_dir = compute_supertrend(h_arr, l_arr, c_arr, ST_MULT_SLOW, ST_LEN)
+    # Share single ATR(10) pass across both ST(10,1) and ST(10,3)
+    atr_w = compute_atr(h_arr, l_arr, c_arr, ST_LEN)
+    hl2_w = (h_arr + l_arr) * 0.5
+    st1_val, st1_dir = _compute_supertrend_from_atr(hl2_w, c_arr, atr_w, ST_MULT_FAST)
+    st3_val, st3_dir = _compute_supertrend_from_atr(hl2_w, c_arr, atr_w, ST_MULT_SLOW)
     rsi_arr = compute_rsi(c_arr, RSI_LEN)
-    obv_arr, obv_sma_arr, has_vol = compute_obv(c_arr, v_arr)
 
+    ts_w = ts_ser.iloc[w_start:]
     if bench_ts_ns is not None and bench_close is not None and len(bench_ts_ns) > 0:
-        s_ts_ns = _ts_to_epoch_ns(ts_ser)
+        s_ts_ns = _ts_to_epoch_ns(ts_w)
         idx = np.searchsorted(bench_ts_ns, s_ts_ns, side="right") - 1
         b_c = np.full(n, np.nan, dtype=float)
         valid = idx >= 0
@@ -1103,59 +1132,79 @@ def build_hover_chart_data(
         rs_arr = np.ones(n, dtype=float)
     rs_sma_arr = compute_sma(rs_arr, RS_SMA_LEN)
 
-    start = max(0, n - int(max_bars))
-    ts_slice = ts_ser.iloc[start:].tolist()
+    obv_arr = obv_full[w_start:]
+    obv_sma_arr = obv_sma_full[w_start:]
+
+    start = max(0, n - mb)
+    ts_slice = ts_w.iloc[start:].tolist()
     prev_day = None
     if start > 0:
-        p_dt = ts_ser.iloc[start - 1]
+        p_dt = ts_w.iloc[start - 1]
         prev_day = (p_dt.year, p_dt.month, p_dt.day)
 
-    def _r(val: float, dec: int = 2):
-        return None if (val is None or np.isnan(val)) else round(float(val), dec)
+    o_l = o_arr.tolist()
+    h_l = h_arr.tolist()
+    l_l = l_arr.tolist()
+    c_l = c_arr.tolist()
+    s1_l = st1_val.tolist()
+    d1_l = st1_dir.tolist()
+    s3_l = st3_val.tolist()
+    d3_l = st3_dir.tolist()
+    rsi_l = rsi_arr.tolist()
+    obv_l = obv_arr.tolist()
+    os_l = obv_sma_arr.tolist()
+    rs_l = rs_arr.tolist()
+    rss_l = rs_sma_arr.tolist()
+    isnan = math.isnan
 
     is_daily = str(tf_label) == "D"
     bars: List[list] = []
     for k, dt in enumerate(ts_slice):
         i = start + k
-        d_key = (dt.year, dt.month, dt.day)
+        yr, mo, dy = dt.year, dt.month, dt.day
+        d_key = (yr, mo, dy)
         is_new_day = prev_day is not None and d_key != prev_day
         prev_day = d_key
         if is_daily:
             t_lbl = dt.strftime("%d %b")
-            day_lbl = dt.strftime("%b") if (k > 0 and dt.day <= 7 and ts_slice[k - 1].month != dt.month) else ""
+            day_lbl = dt.strftime("%b") if (k > 0 and dy <= 7 and ts_slice[k - 1].month != mo) else ""
         else:
-            t_lbl = dt.strftime("%H:%M")
-            day_lbl = str(dt.day) if is_new_day else ""
+            t_lbl = f"{dt.hour:02d}:{dt.minute:02d}"
+            day_lbl = str(dy) if is_new_day else ""
 
+        s1v = s1_l[i]
+        s3v = s3_l[i]
+        rv = rsi_l[i]
+        ov = obv_l[i]
+        osv = os_l[i]
+        rsv = rs_l[i]
+        rssv = rss_l[i]
         bars.append([
             t_lbl,
             day_lbl,
-            round(float(o_arr[i]), 2),
-            round(float(h_arr[i]), 2),
-            round(float(l_arr[i]), 2),
-            round(float(c_arr[i]), 2),
-            _r(st1_val[i], 2),
-            int(st1_dir[i]),
-            _r(st3_val[i], 2),
-            int(st3_dir[i]),
-            _r(rsi_arr[i], 2),
-            round(float(obv_arr[i]), 0) if has_vol else None,
-            _r(obv_sma_arr[i], 0) if has_vol else None,
-            _r(rs_arr[i], 4),
-            _r(rs_sma_arr[i], 4),
+            round(o_l[i], 2),
+            round(h_l[i], 2),
+            round(l_l[i], 2),
+            round(c_l[i], 2),
+            None if isnan(s1v) else round(s1v, 2),
+            d1_l[i],
+            None if isnan(s3v) else round(s3v, 2),
+            d3_l[i],
+            None if isnan(rv) else round(rv, 2),
+            int(round(ov)) if (has_vol and not isnan(ov)) else None,
+            int(round(osv)) if (has_vol and not isnan(osv)) else None,
+            None if isnan(rsv) else round(rsv, 4),
+            None if isnan(rssv) else round(rssv, 4),
         ])
 
-    last_st1 = _r(st1_val[-1], 2)
-    last_st3 = _r(st3_val[-1], 2)
-    last_d1 = int(st1_dir[-1])
-    last_d3 = int(st3_dir[-1])
-    last_rsi = 50.0 if np.isnan(rsi_arr[-1]) else float(rsi_arr[-1])
-    last_obv = 0.0 if np.isnan(obv_arr[-1]) else float(obv_arr[-1])
-    last_obv50 = 0.0 if np.isnan(obv_sma_arr[-1]) else float(obv_sma_arr[-1])
-    last_rs = 1.0 if np.isnan(rs_arr[-1]) else float(rs_arr[-1])
-    last_rs50 = 1.0 if np.isnan(rs_sma_arr[-1]) else float(rs_sma_arr[-1])
+    last_st1 = None if isnan(s1_l[-1]) else round(s1_l[-1], 2)
+    last_st3 = None if isnan(s3_l[-1]) else round(s3_l[-1], 2)
+    last_rsi = 50.0 if isnan(rsi_l[-1]) else rsi_l[-1]
+    last_obv = 0.0 if isnan(obv_l[-1]) else obv_l[-1]
+    last_obv50 = 0.0 if isnan(os_l[-1]) else os_l[-1]
+    last_rs = 1.0 if isnan(rs_l[-1]) else rs_l[-1]
+    last_rs50 = 1.0 if isnan(rss_l[-1]) else rss_l[-1]
 
-    # Format compact OBV/SMA strings for header legend
     def _fmt_k(v: float) -> str:
         av = abs(v)
         pf = "-" if v < 0 else ""
@@ -1171,9 +1220,9 @@ def build_hover_chart_data(
         "tf": str(tf_label),
         "hv": bool(has_vol),
         "s1": last_st1,
-        "d1": last_d1,
+        "d1": d1_l[-1],
         "s3": last_st3,
-        "d3": last_d3,
+        "d3": d3_l[-1],
         "rsi": round(last_rsi, 2),
         "obv_t": _fmt_k(last_obv) if has_vol else "N/A",
         "obv50_t": _fmt_k(last_obv50) if has_vol else "—",
