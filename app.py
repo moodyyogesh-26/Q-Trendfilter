@@ -3859,9 +3859,9 @@ def _render_hawkeye_table(
             return ""
         fv = float(v)
         if fv > 0:
-            return f' style="background-color:{green_bg};color:{kpi_g};"'
+            return f' style="color:{kpi_g};"'
         if fv < 0:
-            return f' style="background-color:{red_bg};color:{kpi_r};"'
+            return f' style="color:{kpi_r};"'
         return ""
 
     def _sort_num(v: Any) -> str:
