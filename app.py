@@ -3889,15 +3889,15 @@ def _render_hawkeye_table(
         body_rows.append(
             f'<tr data-rid="{rid}">'
             f'<td class="td-sr" data-val="{idx}">{idx}</td>'
-            f'<td class="td-num td-hover" data-rid="{rid}" data-val="{_sort_num(ce_strk)}"><span class="sym-hover">{_esc(ce_strk_lbl)}</span></td>'
+            f'<td class="td-num td-hover" data-rid="{rid}" data-mode="ce" data-val="{_sort_num(ce_strk)}"><span class="sym-hover">{_esc(ce_strk_lbl)}</span></td>'
             f'<td class="td-num" data-val="{_sort_num(ce_ltp)}">{_fmt_num(ce_ltp)}</td>'
             f'<td class="td-num{end_div}"{_pct_style(ce_pct)} data-val="{_sort_num(ce_pct)}">{_fmt_pct(ce_pct)}</td>'
             f'{ce_sc_html}'
-            f'<td class="td-sym td-hover" data-rid="{rid}" data-val="{_esc(sym)}"><span class="sym-hover">{_esc(sym)}</span></td>'
+            f'<td class="td-sym td-hover" data-rid="{rid}" data-mode="all" data-val="{_esc(sym)}"><span class="sym-hover">{_esc(sym)}</span></td>'
             f'<td class="td-num" data-val="{_sort_num(sp_ltp)}">{_fmt_num(sp_ltp)}</td>'
             f'<td class="td-num{end_div}"{_pct_style(sp_pct)} data-val="{_sort_num(sp_pct)}">{_fmt_pct(sp_pct)}</td>'
             f'{sp_sc_html}'
-            f'<td class="td-num td-hover" data-rid="{rid}" data-val="{_sort_num(pe_strk)}"><span class="sym-hover">{_esc(pe_strk_lbl)}</span></td>'
+            f'<td class="td-num td-hover" data-rid="{rid}" data-mode="pe" data-val="{_sort_num(pe_strk)}"><span class="sym-hover">{_esc(pe_strk_lbl)}</span></td>'
             f'<td class="td-num" data-val="{_sort_num(pe_ltp)}">{_fmt_num(pe_ltp)}</td>'
             f'<td class="td-num"{_pct_style(pe_pct)} data-val="{_sort_num(pe_pct)}">{_fmt_pct(pe_pct)}</td>'
             f'{pe_sc_html}'
@@ -4019,8 +4019,32 @@ def _render_hawkeye_table(
     white-space: nowrap;
     height: 31px;
     cursor: default;
+    user-select: none;
+    -webkit-user-select: none;
   }}
   table.he tbody td.td-hover {{ cursor: pointer; }}
+  table.he tbody td.cell-sel {{
+    box-shadow: inset 0 0 0 9999px {"rgba(56, 189, 248, 0.24)" if is_dark else "rgba(37, 99, 235, 0.16)"} !important;
+  }}
+  table.he tbody td.cell-anchor {{
+    outline: 2px solid {"#38bdf8" if is_dark else "#2563eb"};
+    outline-offset: -2px;
+  }}
+  #he-copy-toast {{
+    position: fixed;
+    bottom: 12px;
+    right: 14px;
+    z-index: 10060;
+    display: none;
+    background: {"#0ea5e9" if is_dark else "#1d4ed8"};
+    color: #ffffff;
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 5px 10px;
+    border-radius: 6px;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
+    pointer-events: none;
+  }}
   table.he tbody td.td-div {{
     border-right: 2px solid {"#475569" if is_dark else "#94a3b8"};
   }}
@@ -4140,6 +4164,7 @@ def _render_hawkeye_table(
 </div>
 <div id="he-popup"></div>
 <div id="he-ctx-menu"></div>
+<div id="he-copy-toast"></div>
 <script>
 (function() {{
   const CHARTS = {charts_json};
@@ -4434,29 +4459,49 @@ def _render_hawkeye_table(
     return '<div class="he-panel" style="width:' + pw + 'px;height:' + svgH + 'px;">' + parts.join("") + '</div>';
   }}
 
-  function showPopup(rid, x, y) {{
+  let curPopupMode = "all";
+  function showPopup(rid, mode, x, y) {{
     const ch = CHARTS[rid], m = META[rid];
     if (!ch || !m) return;
+    curPopupMode = mode || "all";
     const vw = window.innerWidth;
-    const pw = Math.max(220, Math.min(HC.chartW, Math.floor((vw - 24) / 3)));
     const ceBg = HC.dark ? "rgba(22,163,74,0.14)" : "rgba(22,163,74,0.08)";
     const spBg = HC.dark ? "rgba(56,189,248,0.14)" : "rgba(37,99,235,0.07)";
     const peBg = HC.dark ? "rgba(220,38,38,0.14)" : "rgba(220,38,38,0.08)";
-    popup.innerHTML = '<div class="he-row">' +
-      renderPanel(ch.ce, m.ceLbl, m.cePct, m.cePctPos, ceBg, pw) +
-      renderPanel(ch.sp, m.spLbl, m.spPct, m.spPctPos, spBg, pw) +
-      renderPanel(ch.pe, m.peLbl, m.pePct, m.pePctPos, peBg, pw) +
-      '</div>';
+    if (curPopupMode === "ce") {{
+      const pw = Math.max(220, Math.min(HC.chartW, vw - 24));
+      popup.innerHTML = '<div class="he-row">' + renderPanel(ch.ce, m.ceLbl, m.cePct, m.cePctPos, ceBg, pw) + '</div>';
+    }} else if (curPopupMode === "pe") {{
+      const pw = Math.max(220, Math.min(HC.chartW, vw - 24));
+      popup.innerHTML = '<div class="he-row">' + renderPanel(ch.pe, m.peLbl, m.pePct, m.pePctPos, peBg, pw) + '</div>';
+    }} else {{
+      const pw = Math.max(220, Math.min(HC.chartW, Math.floor((vw - 24) / 3)));
+      popup.innerHTML = '<div class="he-row">' +
+        renderPanel(ch.ce, m.ceLbl, m.cePct, m.cePctPos, ceBg, pw) +
+        renderPanel(ch.sp, m.spLbl, m.spPct, m.spPctPos, spBg, pw) +
+        renderPanel(ch.pe, m.peLbl, m.pePct, m.pePctPos, peBg, pw) +
+        '</div>';
+    }}
     popup.style.display = "block";
     movePopup(x, y);
   }}
   function movePopup(x, y) {{
-    const pw = popup.offsetWidth || 720, ph = popup.offsetHeight || 420;
+    const pw = popup.offsetWidth || 440, ph = popup.offsetHeight || 420;
     const vw = window.innerWidth, vh = window.innerHeight;
-    const left = Math.max(4, Math.min(vw - pw - 4, Math.floor((vw - pw) / 2)));
-    let top = y + 20;
-    if (top + ph > vh - 6) top = y - ph - 14;
-    if (top < 6) top = Math.max(4, Math.floor((vh - ph) / 2));
+    let left, top;
+    if (curPopupMode === "ce" || curPopupMode === "pe") {{
+      left = x + 18;
+      if (left + pw > vw - 8) left = x - pw - 14;
+      if (left < 6) left = Math.max(4, Math.min(vw - pw - 4, Math.floor((vw - pw) / 2)));
+      top = y - Math.floor(ph * 0.35);
+      if (top + ph > vh - 6) top = vh - ph - 6;
+      if (top < 6) top = 6;
+    }} else {{
+      left = Math.max(4, Math.min(vw - pw - 4, Math.floor((vw - pw) / 2)));
+      top = y + 20;
+      if (top + ph > vh - 6) top = y - ph - 14;
+      if (top < 6) top = Math.max(4, Math.floor((vh - ph) / 2));
+    }}
     popup.style.left = left + "px";
     popup.style.top = top + "px";
   }}
@@ -4464,7 +4509,7 @@ def _render_hawkeye_table(
   tbody.addEventListener("mouseover", function(e) {{
     const td = e.target.closest("td.td-hover");
     if (!td) return;
-    showPopup(td.getAttribute("data-rid"), e.clientX, e.clientY);
+    showPopup(td.getAttribute("data-rid"), td.getAttribute("data-mode"), e.clientX, e.clientY);
   }});
   tbody.addEventListener("mousemove", function(e) {{
     const td = e.target.closest("td.td-hover");
@@ -4504,11 +4549,12 @@ def _render_hawkeye_table(
   heCtx.addEventListener("click", function(e) {{
     const btn = e.target.closest("[data-ctx-copy]");
     if (btn) {{
+      const txt = btn.getAttribute("data-ctx-copy") || "";
       const ta = document.createElement("textarea");
-      ta.value = btn.getAttribute("data-ctx-copy") || "";
+      ta.value = txt;
       ta.style.position = "fixed"; ta.style.opacity = "0";
       document.body.appendChild(ta); ta.focus(); ta.select();
-      try {{ document.execCommand("copy"); }} catch (_) {{}}
+      try {{ document.execCommand("copy"); showHeToast("Copied " + txt); }} catch (_) {{}}
       document.body.removeChild(ta);
       hideHeCtx();
       return;
@@ -4519,9 +4565,162 @@ def _render_hawkeye_table(
   document.addEventListener("keydown", function(e) {{ if (e.key === "Escape") hideHeCtx(); }});
   document.querySelector(".wrap").addEventListener("scroll", hideHeCtx);
 
+  // Spreadsheet-style Click / Shift+Click / Drag cell & column selection + Ctrl+C copy
+  const heToast = document.getElementById("he-copy-toast");
+  let anchorPos = null;
+  let focusPos = null;
+  let isDragging = false;
+  let toastTimer = null;
+
+  function showHeToast(msg) {{
+    heToast.textContent = msg;
+    heToast.style.display = "block";
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function() {{ heToast.style.display = "none"; }}, 1200);
+  }}
+
+  function getCellPos(td) {{
+    if (!td || !td.parentElement) return null;
+    const rows = Array.from(tbody.querySelectorAll("tr"));
+    const r = rows.indexOf(td.parentElement);
+    const c = td.cellIndex;
+    if (r < 0 || c < 0) return null;
+    return {{ r: r, c: c }};
+  }}
+
+  function clearSelection() {{
+    tbody.querySelectorAll("td.cell-sel, td.cell-anchor").forEach(function(el) {{
+      el.classList.remove("cell-sel", "cell-anchor");
+    }});
+    anchorPos = null;
+    focusPos = null;
+  }}
+
+  function applySelection() {{
+    tbody.querySelectorAll("td.cell-sel, td.cell-anchor").forEach(function(el) {{
+      el.classList.remove("cell-sel", "cell-anchor");
+    }});
+    if (!anchorPos || !focusPos) return;
+    const r1 = Math.min(anchorPos.r, focusPos.r);
+    const r2 = Math.max(anchorPos.r, focusPos.r);
+    const c1 = Math.min(anchorPos.c, focusPos.c);
+    const c2 = Math.max(anchorPos.c, focusPos.c);
+    const rows = tbody.querySelectorAll("tr");
+    for (let r = r1; r <= r2; r++) {{
+      const tr = rows[r];
+      if (!tr) continue;
+      for (let c = c1; c <= c2; c++) {{
+        const cell = tr.children[c];
+        if (!cell) continue;
+        cell.classList.add("cell-sel");
+        if (r === anchorPos.r && c === anchorPos.c) cell.classList.add("cell-anchor");
+      }}
+    }}
+  }}
+
+  function getSelectedText() {{
+    if (!anchorPos || !focusPos) return {{ text: "", count: 0 }};
+    const r1 = Math.min(anchorPos.r, focusPos.r);
+    const r2 = Math.max(anchorPos.r, focusPos.r);
+    const c1 = Math.min(anchorPos.c, focusPos.c);
+    const c2 = Math.max(anchorPos.c, focusPos.c);
+    const rows = tbody.querySelectorAll("tr");
+    const lines = [];
+    let count = 0;
+    for (let r = r1; r <= r2; r++) {{
+      const tr = rows[r];
+      if (!tr) continue;
+      const vals = [];
+      for (let c = c1; c <= c2; c++) {{
+        const cell = tr.children[c];
+        if (!cell) continue;
+        vals.push(cell.textContent.trim());
+        count++;
+      }}
+      lines.push(vals.join("\\t"));
+    }}
+    return {{ text: lines.join("\\n"), count: count }};
+  }}
+
+  function copySelectedToClipboard(ev) {{
+    const res = getSelectedText();
+    if (!res.count) return;
+    if (ev && ev.clipboardData) {{
+      ev.preventDefault();
+      ev.clipboardData.setData("text/plain", res.text);
+      showHeToast("Copied " + res.count + (res.count === 1 ? " cell" : " cells"));
+      return;
+    }}
+    const ta = document.createElement("textarea");
+    ta.value = res.text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    ta.style.top = "0";
+    ta.style.left = "0";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    let ok = false;
+    try {{ ok = document.execCommand("copy"); }} catch (_) {{ ok = false; }}
+    document.body.removeChild(ta);
+    if (!ok && navigator.clipboard && navigator.clipboard.writeText) {{
+      navigator.clipboard.writeText(res.text).then(function() {{
+        showHeToast("Copied " + res.count + (res.count === 1 ? " cell" : " cells"));
+      }}).catch(function() {{}});
+    }} else if (ok) {{
+      showHeToast("Copied " + res.count + (res.count === 1 ? " cell" : " cells"));
+    }}
+  }}
+
+  tbody.addEventListener("mousedown", function(e) {{
+    if (e.button !== 0) return;
+    const td = e.target.closest("td");
+    if (!td) return;
+    const pos = getCellPos(td);
+    if (!pos) return;
+    e.preventDefault();
+    window.focus();
+    if (e.shiftKey && anchorPos) {{
+      focusPos = pos;
+    }} else {{
+      anchorPos = pos;
+      focusPos = pos;
+      isDragging = true;
+    }}
+    applySelection();
+  }});
+
+  tbody.addEventListener("mouseenter", function(e) {{
+    if (!isDragging || !anchorPos) return;
+    const td = e.target.closest("td");
+    if (!td) return;
+    const pos = getCellPos(td);
+    if (!pos) return;
+    focusPos = pos;
+    applySelection();
+  }}, true);
+
+  document.addEventListener("mouseup", function() {{ isDragging = false; }});
+
+  document.addEventListener("keydown", function(e) {{
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c") {{
+      if (anchorPos && focusPos) {{
+        e.preventDefault();
+        copySelectedToClipboard(null);
+      }}
+    }} else if (e.key === "Escape") {{
+      clearSelection();
+    }}
+  }});
+
+  document.addEventListener("copy", function(e) {{
+    if (anchorPos && focusPos) copySelectedToClipboard(e);
+  }});
+
   let sortCol = -1, sortAsc = false;
   tbl.querySelectorAll("thead th[data-col]").forEach(function(th) {{
     th.addEventListener("click", function() {{
+      clearSelection();
       const col = parseInt(th.getAttribute("data-col"), 10);
       const isNum = th.getAttribute("data-type") === "num";
       if (sortCol === col) sortAsc = !sortAsc;
@@ -4975,7 +5174,7 @@ with tab_he:
     elif not os.path.exists(FILES["FO_Bhavcopy"]):
         st.info("Fetch or upload '2. Options Bhavcopy (F&O)' in the sidebar to use HawkEye.")
     else:
-        st.caption("Hover **Symbol**, **CE Strike**, or **PE Strike** to inspect **CE | SPOT | PE** charts together in one frame. Use **Hover Chart Settings** in the right sidebar to toggle `ST Fill Cloud`, `RSI`, `OBV`, `RS`, `Candles Shown`, and `Chart Width`.")
+        st.caption("Hover **Symbol** for all 3 charts (**CE | SPOT | PE**), **CE Strike** for CE chart only, or **PE Strike** for PE chart only. Use **Hover Chart Settings** in the right sidebar to toggle `ST Fill Cloud`, `RSI`, `OBV`, `RS`, `Candles Shown`, and `Chart Width`.")
         strike_file_he = FILES["Strike_Selection"] if os.path.exists(FILES["Strike_Selection"]) else None
         df_fo_he, _, _ = process_fo_bhavcopy(
             FILES["FO_Bhavcopy"], fo_json_df,
