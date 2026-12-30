@@ -79,9 +79,18 @@ from qtrend import (
     sort_scanner_df,
 )
 
+_LOGO_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logo.svg")
+_LOGO_SVG_INLINE = ""
+if os.path.exists(_LOGO_PATH):
+    try:
+        with open(_LOGO_PATH, "r", encoding="utf-8") as _lf:
+            _LOGO_SVG_INLINE = _lf.read().replace('width="64" height="64"', 'width="42" height="42"')
+    except Exception:
+        _LOGO_SVG_INLINE = ""
+
 st.set_page_config(
     page_title="Q-Trend Filter",
-    page_icon="📈",
+    page_icon=_LOGO_PATH if os.path.exists(_LOGO_PATH) else "📈",
     layout="wide",
 )
 
@@ -649,12 +658,20 @@ def render_header(
         )
     time_pill = f'<span class="qf-pill">🕒 {now_str} IST</span>'
 
+    logo_html = (
+        f'<div style="width:42px;height:42px;flex:0 0 42px;line-height:0;display:flex;align-items:center;">{_LOGO_SVG_INLINE}</div>'
+        if _LOGO_SVG_INLINE
+        else ""
+    )
     badges_html = "".join(p for p in (mode_pill, rs_pill, feed_pill, exp_pill, time_pill) if p)
     st.markdown(
         f'<div class="qf-topbar">'
-        f'<div>'
+        f'<div style="display:flex;align-items:center;gap:12px;min-width:0;">'
+        f'{logo_html}'
+        f'<div style="min-width:0;">'
         f'<div class="qf-title">Q-Trend Filter</div>'
         f'<div class="qf-subtitle">Real-Time Quad Trend, Momentum &amp; Breakout Radar · Live Spot, Indices &amp; Options</div>'
+        f'</div>'
         f'</div>'
         f'<div class="qf-badges">{badges_html}</div>'
         f'</div>',
