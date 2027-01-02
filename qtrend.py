@@ -1230,3 +1230,167 @@ def build_hover_chart_data(
         "rs50": round(last_rs50, 4),
         "bars": bars,
     }
+
+
+def build_workbench_chart_data(
+    df_in: Optional[pd.DataFrame],
+    bench_ts_ns: Optional[np.ndarray],
+    bench_close: Optional[np.ndarray],
+    tf_label: str = "5",
+    max_bars: int = 320,
+    live_ltp: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    """Build full interactive 4-pane TradingView Lightweight Charts payload for Q-Trend."""
+    if df_in is None or df_in.empty:
+        return None
+
+    c_full = df_in["close"].to_numpy(dtype=float)
+    n_full = len(c_full)
+    if n_full < 2:
+        return None
+    o_full = df_in["open"].to_numpy(dtype=float)
+    h_full = df_in["high"].to_numpy(dtype=float)
+    l_full = df_in["low"].to_numpy(dtype=float)
+    v_full = df_in["volume"].to_numpy(dtype=float) if "volume" in df_in.columns else np.zeros(n_full, dtype=float)
+    ts_ser = df_in["timestamp"]
+
+    now_ist = datetime.now(IST)
+    last_dt = ts_ser.iloc[-1]
+    last_date = last_dt.date() if hasattr(last_dt, "date") else None
+    if (
+        live_ltp is not None
+        and live_ltp > 0
+        and _is_market_hours_ist(now_ist)
+        and last_date == now_ist.date()
+    ):
+        lp = float(live_ltp)
+        c_full = c_full.copy()
+        h_full = h_full.copy()
+        l_full = l_full.copy()
+        c_full[-1] = lp
+        if lp > h_full[-1]:
+            h_full[-1] = lp
+        if lp < l_full[-1]:
+            l_full[-1] = lp
+
+    # Compute indicators over full history for exact TradingView alignment in workbench
+    atr_f = compute_atr(h_full, l_full, c_full, ST_LEN)
+    hl2_f = (h_full + l_full) * 0.5
+    st1_val, st1_dir = _compute_supertrend_from_atr(hl2_f, c_full, atr_f, ST_MULT_FAST)
+    st3_val, st3_dir = _compute_supertrend_from_atr(hl2_f, c_full, atr_f, ST_MULT_SLOW)
+    rsi_arr = compute_rsi(c_full, RSI_LEN)
+    obv_arr, obv_sma_arr, has_vol = compute_obv(c_full, v_full)
+
+    ts_ns_full = _ts_to_epoch_ns(ts_ser)
+    if bench_ts_ns is not None and bench_close is not None and len(bench_ts_ns) > 0:
+        idx = np.searchsorted(bench_ts_ns, ts_ns_full, side="right") - 1
+        b_c = np.full(n_full, np.nan, dtype=float)
+        valid = idx >= 0
+        if np.any(valid):
+            b_c[valid] = bench_close[idx[valid]]
+        rs_arr = np.where((~np.isnan(b_c)) & (b_c != 0), c_full / b_c, 1.0)
+    else:
+        rs_arr = np.ones(n_full, dtype=float)
+    rs_sma_arr = compute_sma(rs_arr, RS_SMA_LEN)
+
+    start = max(0, n_full - int(max_bars))
+    # Shift UTC epoch seconds by +05:30 (19800s) so LWC displays exact IST axis labels
+    times_ist = ((ts_ns_full[start:] // 1_000_000_000) + 19800).astype(int).tolist()
+    ts_slice = ts_ser.iloc[start:].tolist()
+
+    o_l = o_full[start:].tolist()
+    h_l = h_full[start:].tolist()
+    l_l = l_full[start:].tolist()
+    c_l = c_full[start:].tolist()
+    s1_l = st1_val[start:].tolist()
+    d1_l = st1_dir[start:].tolist()
+    s3_l = st3_val[start:].tolist()
+    d3_l = st3_dir[start:].tolist()
+    rsi_l = rsi_arr[start:].tolist()
+    obv_l = obv_arr[start:].tolist()
+    os_l = obv_sma_arr[start:].tolist()
+    rs_l = rs_arr[start:].tolist()
+    rss_l = rs_sma_arr[start:].tolist()
+    isnan = math.isnan
+    is_daily = str(tf_label).upper() == "D"
+
+    bars: List[list] = []
+    for i, dt in enumerate(ts_slice):
+        t_lbl = dt.strftime("%d %b") if is_daily else f"{dt.strftime('%d %b')} {dt.hour:02d}:{dt.minute:02d}"
+        s1v, s3v, rv = s1_l[i], s3_l[i], rsi_l[i]
+        ov, osv = obv_l[i], os_l[i]
+        rsv, rssv = rs_l[i], rss_l[i]
+        bars.append([
+            t_lbl,
+            round(o_l[i], 2),
+            round(h_l[i], 2),
+            round(l_l[i], 2),
+            round(c_l[i], 2),
+            None if isnan(s1v) else round(s1v, 2),
+            int(d1_l[i]),
+            None if isnan(s3v) else round(s3v, 2),
+            int(d3_l[i]),
+            None if isnan(rv) else round(rv, 2),
+            int(round(ov)) if (has_vol and not isnan(ov)) else None,
+            int(round(osv)) if (has_vol and not isnan(osv)) else None,
+            None if isnan(rsv) else round(rsv, 4),
+            None if isnan(rssv) else round(rssv, 4),
+        ])
+
+    def _fmt_k(v: float) -> str:
+        av = abs(v)
+        pf = "-" if v < 0 else ""
+        if av >= 1_000_000_000:
+            return f"{pf}{av/1_000_000_000:.2f}B"
+        if av >= 1_000_000:
+            return f"{pf}{av/1_000_000:.2f}M"
+        if av >= 1_000:
+            return f"{pf}{av/1_000:.2f}K"
+        return f"{pf}{av:.0f}"
+
+    last_c = float(c_full[-1])
+    # Day % change using previous trading day's close when intraday
+    prev_c = float(c_full[-2])
+    if not is_daily:
+        d_last = ts_ser.iloc[-1].date()
+        for j in range(n_full - 2, -1, -1):
+            if ts_ser.iloc[j].date() != d_last:
+                prev_c = float(c_full[j])
+                break
+    pct_chg = ((last_c - prev_c) / prev_c * 100.0) if prev_c > 0 else 0.0
+
+    last_s1 = None if isnan(s1_l[-1]) else round(float(s1_l[-1]), 2)
+    last_s3 = None if isnan(s3_l[-1]) else round(float(s3_l[-1]), 2)
+    last_d1, last_d3 = int(d1_l[-1]), int(d3_l[-1])
+    st_state = 1 if (last_d1 == -1 and last_d3 == -1) else (-1 if (last_d1 == 1 and last_d3 == 1) else 0)
+    last_rsi = 50.0 if isnan(rsi_l[-1]) else float(rsi_l[-1])
+    last_obv = 0.0 if isnan(obv_l[-1]) else float(obv_l[-1])
+    last_obv50 = 0.0 if isnan(os_l[-1]) else float(os_l[-1])
+    last_rs = 1.0 if isnan(rs_l[-1]) else float(rs_l[-1])
+    last_rs50 = 1.0 if isnan(rss_l[-1]) else float(rss_l[-1])
+    st1_diff = ((last_c - last_s1) / last_s1 * 100.0) if (last_s1 and last_s1 != 0) else None
+    st3_diff = ((last_c - last_s3) / last_s3 * 100.0) if (last_s3 and last_s3 != 0) else None
+
+    return {
+        "tf": str(tf_label),
+        "hv": bool(has_vol),
+        "times": times_ist,
+        "bars": bars,
+        "last_c": round(last_c, 2),
+        "prev_c": round(prev_c, 2),
+        "pct_chg": round(pct_chg, 2),
+        "s1": last_s1,
+        "d1": last_d1,
+        "s3": last_s3,
+        "d3": last_d3,
+        "st_state": st_state,
+        "st1_diff_pct": round(st1_diff, 2) if st1_diff is not None else None,
+        "st3_diff_pct": round(st3_diff, 2) if st3_diff is not None else None,
+        "rsi": round(last_rsi, 2),
+        "obv_t": _fmt_k(last_obv) if has_vol else "N/A",
+        "obv50_t": _fmt_k(last_obv50) if has_vol else "—",
+        "obv_bull": bool(has_vol and last_obv > last_obv50),
+        "rs": round(last_rs, 4),
+        "rs50": round(last_rs50, 4),
+        "rs_bull": bool(last_rs > last_rs50),
+    }

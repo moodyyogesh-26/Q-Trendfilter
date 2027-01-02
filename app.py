@@ -73,6 +73,7 @@ from qtrend import (
     analyze_symbol_from_candles,
     analyze_symbol_from_ohlc,
     build_hover_chart_data,
+    build_workbench_chart_data,
     compute_value_table_metrics,
     compute_vt_metrics_fast,
     fast_resample_ohlcv,
@@ -780,8 +781,8 @@ def render_filter_sidebar(show_options_controls: bool = False, active_segment: s
             key="qtw_search",
         )
 
-        seg_p = active_segment if active_segment in ("fo", "eq", "he") else "fo"
-        is_he = (seg_p == "he")
+        seg_p = active_segment if active_segment in ("fo", "eq", "he", "ch") else "fo"
+        is_he = seg_p in ("he", "ch")
 
         if show_options_controls:
             if not is_he:
@@ -5010,20 +5011,548 @@ def _render_hawkeye_table(
     st.iframe(html_doc, width="stretch", height=iframe_h)
 
 
+# =====================================================================
+# INTERACTIVE 4-PANE TRADINGVIEW LIGHTWEIGHT CHARTS (MomentumDesk Engine)
+# =====================================================================
+@st.cache_data(show_spinner=False)
+def _load_lwc_js() -> str:
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "lightweight-charts.standalone.production.js")
+    if os.path.exists(p):
+        with open(p, "r", encoding="utf-8") as f:
+            return f.read()
+    return ""
+
+
+def _build_qt_lwc_html(
+    sym_label: str,
+    payload: Optional[Dict[str, Any]],
+    tv_url: str,
+    show_cloud: bool = False,
+    show_rsi: bool = True,
+    show_obv: bool = True,
+    show_rs: bool = True,
+    show_price_line: bool = True,
+    dark: bool = False,
+) -> Tuple[str, int]:
+    """Interactive Q-Trend Lightweight Charts workbench (pan, zoom, price-scale wheel, synced crosshair, Fit)."""
+    lwc_js = _load_lwc_js()
+    if not lwc_js or not payload or not payload.get("bars"):
+        return (
+            '<div style="height:360px;display:flex;align-items:center;justify-content:center;'
+            'border:1px solid #cbd5e1;border-radius:10px;font-weight:600;color:#64748b;">'
+            'No candle data available for this instrument / timeframe.</div>',
+            370,
+        )
+
+    panes_meta: List[Tuple[str, int]] = [("price", 320)]
+    if show_rsi:
+        panes_meta.append(("rsi", 96))
+    if show_obv:
+        panes_meta.append(("obv", 96))
+    if show_rs:
+        panes_meta.append(("rs", 110))
+    total_chart_h = sum(h for _, h in panes_meta)
+    iframe_h = total_chart_h + 52
+
+    pane_divs = []
+    for idx_p, (pk, ph) in enumerate(panes_meta):
+        last_cls = " last" if idx_p == len(panes_meta) - 1 else ""
+        extra = ""
+        if pk == "price":
+            extra = (
+                '<canvas id="st-cloud-cv"></canvas>'
+                '<div class="mom-chip"><span class="mom-b" id="st-chip"></span>'
+                '<button type="button" class="fit-btn" id="fit-btn" title="Reset price &amp; time scales">↺ Fit</button></div>'
+            )
+        elif pk == "obv":
+            extra = '<div id="no-vol-msg" style="display:none;position:absolute;left:50%;top:55%;transform:translate(-50%,-50%);z-index:8;font-size:11px;font-weight:700;color:#94a3b8;pointer-events:none;">No volume data</div>'
+        pane_divs.append(f'<div class="pane{last_cls}" id="pane-{pk}" style="height:{ph}px;"><div class="leg" id="leg-{pk}"></div>{extra}</div>')
+
+    data_json = json.dumps(payload, separators=(",", ":")).replace("</", "<\\/")
+    pane_keys_json = json.dumps([pk for pk, _ in panes_meta])
+    bg = "#0f172a" if dark else "#ffffff"
+    txt_main = "#e2e8f0" if dark else "#0f172a"
+    txt_mut = "#94a3b8" if dark else "#475569"
+    grid_col = "rgba(148,163,184,0.12)" if dark else "#f1f5f9"
+    border_col = "#334155" if dark else "#d5dce6"
+    pane_div_col = "#1e293b" if dark else "#e2e8f0"
+    leg_bg = "rgba(15,23,42,0.86)" if dark else "rgba(255,255,255,0.88)"
+    chip_bg = "#1e293b" if dark else "#f1f5f9"
+    bull_fill = "#0f172a" if dark else "#ffffff"
+    bull_edge = "#cbd5e1" if dark else "#1e293b"
+    bear_fill = "#94a3b8" if dark else "#334155"
+    ltp_col = "#e2e8f0" if dark else "#0f172a"
+    st_up = "rgba(34,197,94,0.82)" if dark else "rgba(0,128,0,0.75)"
+    st_dn = "rgba(220,38,38,0.85)" if dark else "rgba(128,0,0,0.75)"
+    st_up_solid = "#22c55e" if dark else "#008000"
+    st_dn_solid = "#dc2626" if dark else "#800000"
+    rsi_col = "#a78bfa" if dark else "#7c3aed"
+    obv_col = "#f87171" if dark else "#ef4444"
+    obv_sma_col = "#38bdf8" if dark else "#0ea5e9"
+    rs_col = "#94a3b8" if dark else "#64748b"
+    rs_sma_col = "#60a5fa" if dark else "#2563eb"
+
+    html_doc = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+*{{box-sizing:border-box;font-family:ui-sans-serif,-apple-system,"Segoe UI",Roboto,sans-serif;}}
+body{{margin:0;padding:0 0 4px;background:transparent;color:{txt_main};}}
+.tv-shell{{position:relative;background:{bg};border:1px solid {border_col};border-radius:10px;overflow:hidden;box-shadow:0 3px 12px rgba(15,23,42,0.06);}}
+#tv-vxhair{{position:absolute;top:0;bottom:24px;width:0;border-left:1px dashed #64748b;z-index:12;pointer-events:none;display:none;}}
+#tv-time-pill{{position:absolute;bottom:2px;transform:translateX(-50%);background:{txt_main};color:{bg};font-size:10px;font-weight:700;padding:2px 8px;border-radius:3px;white-space:nowrap;z-index:14;pointer-events:none;display:none;font-variant-numeric:tabular-nums;}}
+.pane{{position:relative;width:100%;border-bottom:1px solid {pane_div_col};}}
+.pane.last{{border-bottom:none;}}
+.pane .tv-lightweight-charts table td:last-child,
+.pane .tv-lightweight-charts table td:last-child canvas,
+.pane.last .tv-lightweight-charts table tr:last-child td,
+.pane.last .tv-lightweight-charts table tr:last-child canvas{{touch-action:none !important;}}
+.leg{{position:absolute;top:5px;left:8px;z-index:10;pointer-events:none;background:{leg_bg};backdrop-filter:blur(2px);padding:2px 6px;border-radius:4px;font-size:10.5px;font-weight:700;color:{txt_mut};display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-variant-numeric:tabular-nums;}}
+.tf-chip{{background:{chip_bg};border:1px solid {border_col};color:{txt_main};padding:1px 6px;border-radius:4px;font-size:10px;font-weight:800;}}
+.mom-chip{{position:absolute;top:5px;right:78px;z-index:10;display:flex;align-items:center;gap:5px;}}
+.mom-b{{padding:2px 8px;border-radius:5px;font-size:10px;font-weight:800;border:1px solid transparent;pointer-events:none;}}
+.fit-btn{{border:1px solid {border_col};background:{bg};color:{txt_main};border-radius:5px;padding:2px 8px;font-size:10px;font-weight:800;cursor:pointer;line-height:1.3;}}
+.fit-btn:hover{{border-color:#2563eb;color:#2563eb;}}
+#st-cloud-cv{{position:absolute;inset:0;z-index:6;pointer-events:none;}}
+.tv-tip{{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-top:6px;padding:0 3px;font-size:11.3px;color:{txt_mut};user-select:none;}}
+.tv-tip b{{color:#2563eb;}}
+.tv-tip .lnk{{cursor:pointer;font-weight:600;}}
+@media (max-width:600px){{
+  .leg{{font-size:9px;gap:4px;max-width:calc(100% - 125px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex-wrap:nowrap;}}
+  .mom-chip{{right:58px;gap:3px;}}
+}}
+</style></head><body>
+<div class="tv-shell" id="tv-shell">
+  {"".join(pane_divs)}
+  <div id="tv-vxhair"></div>
+  <div id="tv-time-pill"></div>
+</div>
+<div class="tv-tip">
+  <span>Drag chart to pan · Drag price/time scale to stretch &amp; zoom · Wheel to zoom · Double-click axis to auto-fit</span>
+  <span class="lnk" id="wb-note">Double-click chart to open <b>{html_lib.escape(sym_label)}</b> in TradingView ↗</span>
+</div>
+<script>{lwc_js}</script>
+<script>
+const P = {data_json};
+const PANE_KEYS = {pane_keys_json};
+const URL_TV = {json.dumps(tv_url)};
+const SYM_LBL = {json.dumps(sym_label)};
+const SHOW_CLOUD = {json.dumps(bool(show_cloud))};
+const SHOW_PLINE = {json.dumps(bool(show_price_line))};
+const DARK = {json.dumps(bool(dark))};
+const bars = P.bars || [];
+const rawTimes = P.times || [];
+const isDaily = String(P.tf || "").toUpperCase() === "D";
+const tfLbl = isDaily ? "1D" : (/^\\d+$/.test(String(P.tf || "")) ? P.tf + "m" : String(P.tf || ""));
+
+const times = [];
+let prevT = 0;
+for (let i = 0; i < bars.length; i++) {{
+  let t = (rawTimes[i] !== undefined && rawTimes[i] !== null) ? Number(rawTimes[i]) : (1735600000 + i * 900);
+  if (i > 0 && t <= prevT) t = prevT + 1;
+  prevT = t;
+  times.push(t);
+}}
+const tIdx = new Map();
+times.forEach((t, i) => tIdx.set(t, i));
+
+const fp = (v, d = 2) => (v === null || v === undefined || !isFinite(v)) ? "—" : Number(v).toFixed(d);
+const fk = (v) => {{
+  if (v === null || v === undefined || !isFinite(v)) return "—";
+  const av = Math.abs(v), pf = v < 0 ? "-" : "";
+  if (av >= 1e9) return pf + (av / 1e9).toFixed(2) + "B";
+  if (av >= 1e6) return pf + (av / 1e6).toFixed(2) + "M";
+  if (av >= 1e3) return pf + (av / 1e3).toFixed(2) + "K";
+  return pf + av.toFixed(0);
+}};
+
+const baseOpts = (el, showTime) => ({{
+  width: el.clientWidth || 860,
+  height: el.clientHeight || 100,
+  layout: {{ background: {{ type: "solid", color: "{bg}" }}, textColor: "{txt_mut}", fontSize: 10.5, attributionLogo: showTime }},
+  grid: {{ vertLines: {{ color: "{grid_col}", style: 2 }}, horzLines: {{ color: "{grid_col}" }} }},
+  crosshair: {{
+    mode: LightweightCharts.CrosshairMode.Normal,
+    vertLine: {{ visible: false, labelVisible: false }},
+    horzLine: {{ color: "#64748b", width: 1, style: 2, labelBackgroundColor: "{txt_main}" }},
+  }},
+  rightPriceScale: {{
+    borderColor: "{border_col}",
+    minimumWidth: (el.clientWidth || window.innerWidth) <= 560 ? 54 : 70,
+    scaleMargins: {{ top: 0.14, bottom: 0.08 }},
+  }},
+  timeScale: {{
+    borderColor: "{border_col}",
+    visible: showTime,
+    timeVisible: !isDaily,
+    secondsVisible: false,
+    rightOffset: 3,
+    barSpacing: 7.5,
+    minBarSpacing: 0.5,
+    tickMarkFormatter: (time, tickMarkType) => {{
+      const d = new Date(time * 1000);
+      if (tickMarkType === 2) return String(d.getUTCDate());
+      if (tickMarkType === 1) return ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"][d.getUTCMonth()];
+      if (tickMarkType === 0) return String(d.getUTCFullYear());
+      try {{
+        const lastCh = allCharts[allCharts.length - 1];
+        const rng = lastCh ? lastCh.timeScale().getVisibleLogicalRange() : null;
+        if (!isDaily && rng && (rng.to - rng.from) <= 55) {{
+          return String(d.getUTCHours()).padStart(2, "0") + ":" + String(d.getUTCMinutes()).padStart(2, "0");
+        }}
+      }} catch (e) {{}}
+      return "";
+    }},
+  }},
+  handleScroll: {{ mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: true }},
+  handleScale: {{ axisPressedMouseMove: {{ time: true, price: true }}, mouseWheel: true, pinch: true }},
+}});
+
+const chartsByKey = {{}};
+const elsByKey = {{}};
+const allCharts = [];
+const allEls = [];
+const seriesByKey = {{}};
+const marginsByKey = {{}};
+
+PANE_KEYS.forEach((pk, pi) => {{
+  const el = document.getElementById("pane-" + pk);
+  const ch = LightweightCharts.createChart(el, baseOpts(el, pi === PANE_KEYS.length - 1));
+  chartsByKey[pk] = ch;
+  elsByKey[pk] = el;
+  allCharts.push(ch);
+  allEls.push(el);
+  seriesByKey[pk] = [];
+}});
+
+// ---- PANE 1: Candles + Dual Supertrend (close > ST colors matching chart look.txt) ----
+const p1 = elsByKey["price"], c1 = chartsByKey["price"];
+const cloudCv = document.getElementById("st-cloud-cv");
+const candleS = c1.addCandlestickSeries({{
+  upColor: "{bull_fill}", downColor: "{bear_fill}",
+  borderUpColor: "{bull_edge}", borderDownColor: "{bear_fill}",
+  wickUpColor: "{bull_edge}", wickDownColor: "{bear_fill}",
+  priceLineVisible: SHOW_PLINE, lastValueVisible: true,
+  priceLineColor: "{ltp_col}", priceLineWidth: 1, priceLineStyle: 2,
+}});
+// Build continuous per-bar colored ST lines via LineSeries with per-point color
+const st1S = c1.addLineSeries({{ lineWidth: 1, priceLineVisible: false, lastValueVisible: true, crosshairMarkerVisible: false, title: "ST1" }});
+const st3S = c1.addLineSeries({{ lineWidth: 1, priceLineVisible: false, lastValueVisible: true, crosshairMarkerVisible: false, title: "ST3" }});
+const cData = [], st1D = [], st3D = [];
+const rsiD = [], obvD = [], obvSD = [], rsD = [], rsSD = [];
+for (let i = 0; i < bars.length; i++) {{
+  const r = bars[i], t = times[i];
+  // [0:t_lbl, 1:o, 2:h, 3:l, 4:c, 5:s1, 6:d1, 7:s3, 8:d3, 9:rsi, 10:obv, 11:obv50, 12:rs, 13:rs50]
+  cData.push({{ time: t, open: r[1], high: r[2], low: r[3], close: r[4] }});
+  if (r[5] !== null) st1D.push({{ time: t, value: r[5], color: r[4] > r[5] ? "{st_up}" : "{st_dn}" }});
+  if (r[7] !== null) st3D.push({{ time: t, value: r[7], color: r[4] > r[7] ? "{st_up}" : "{st_dn}" }});
+  if (r[9] !== null) rsiD.push({{ time: t, value: r[9] }});
+  if (r[10] !== null) obvD.push({{ time: t, value: r[10] }});
+  if (r[11] !== null) obvSD.push({{ time: t, value: r[11] }});
+  if (r[12] !== null) rsD.push({{ time: t, value: r[12] }});
+  if (r[13] !== null) rsSD.push({{ time: t, value: r[13] }});
+}}
+candleS.setData(cData);
+st1S.setData(st1D);
+st3S.setData(st3D);
+seriesByKey["price"] = [candleS, st1S, st3S];
+marginsByKey["price"] = {{ top: 0.14, bottom: 0.08 }};
+
+// ---- Synced ST Fill Cloud on Canvas (matches chart look.txt CS1/CS2/CS3 at 85% transparency) ----
+const drawCloud = () => {{
+  if (!cloudCv) return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = p1.clientWidth || 1, h = p1.clientHeight || 1;
+  if (cloudCv.width !== Math.round(w * dpr) || cloudCv.height !== Math.round(h * dpr)) {{
+    cloudCv.width = Math.round(w * dpr);
+    cloudCv.height = Math.round(h * dpr);
+    cloudCv.style.width = w + "px";
+    cloudCv.style.height = h + "px";
+  }}
+  const ctx = cloudCv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  if (!SHOW_CLOUD) return;
+  const axisW = c1.priceScale("right").width() || 70;
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, Math.max(0, w - axisW), h);
+  ctx.clip();
+  const ts = c1.timeScale();
+  for (let i = 1; i < bars.length; i++) {{
+    const a = bars[i - 1], b = bars[i];
+    if (a[5] === null || a[7] === null || b[5] === null || b[7] === null) continue;
+    const x1 = ts.logicalToCoordinate(i - 1), x2 = ts.logicalToCoordinate(i);
+    const ya1 = candleS.priceToCoordinate(a[5]), yb1 = candleS.priceToCoordinate(b[5]);
+    const ya3 = candleS.priceToCoordinate(a[7]), yb3 = candleS.priceToCoordinate(b[7]);
+    if ([x1, x2, ya1, yb1, ya3, yb3].some(v => v === null || !isFinite(v))) continue;
+    if (b[6] === -1 && b[8] === -1) ctx.fillStyle = DARK ? "rgba(0,128,0,0.22)" : "rgba(0,128,0,0.15)";
+    else if (b[6] === 1 && b[8] === 1) ctx.fillStyle = DARK ? "rgba(255,0,0,0.20)" : "rgba(255,0,0,0.15)";
+    else ctx.fillStyle = DARK ? "rgba(128,128,128,0.18)" : "rgba(128,128,128,0.15)";
+    ctx.beginPath();
+    ctx.moveTo(x1, ya1);
+    ctx.lineTo(x2, yb1);
+    ctx.lineTo(x2, yb3);
+    ctx.lineTo(x1, ya3);
+    ctx.closePath();
+    ctx.fill();
+  }}
+  ctx.restore();
+}};
+
+// ---- Lower Panes ----
+if (chartsByKey["rsi"]) {{
+  const cR = chartsByKey["rsi"];
+  cR.priceScale("right").applyOptions({{ scaleMargins: {{ top: 0.14, bottom: 0.12 }} }});
+  const sR = cR.addLineSeries({{ color: "{rsi_col}", lineWidth: 1.5, priceLineVisible: false, lastValueVisible: true, crosshairMarkerVisible: false }});
+  sR.setData(rsiD);
+  sR.createPriceLine({{ price: 50, color: "#64748b", lineWidth: 1, lineStyle: 2, axisLabelVisible: false }});
+  seriesByKey["rsi"] = [sR];
+  marginsByKey["rsi"] = {{ top: 0.14, bottom: 0.12 }};
+}}
+if (chartsByKey["obv"]) {{
+  const cO = chartsByKey["obv"];
+  cO.priceScale("right").applyOptions({{ scaleMargins: {{ top: 0.16, bottom: 0.14 }} }});
+  if (!P.hv) {{
+    document.getElementById("no-vol-msg").style.display = "block";
+    seriesByKey["obv"] = [];
+  }} else {{
+    const sOs = cO.addLineSeries({{ color: "{obv_sma_col}", lineWidth: 1.4, priceLineVisible: false, lastValueVisible: true, crosshairMarkerVisible: false, priceFormat: {{ type: "volume" }} }});
+    const sO = cO.addLineSeries({{ color: "{obv_col}", lineWidth: 1.4, priceLineVisible: false, lastValueVisible: true, crosshairMarkerVisible: false, priceFormat: {{ type: "volume" }} }});
+    sOs.setData(obvSD);
+    sO.setData(obvD);
+    seriesByKey["obv"] = [sO, sOs];
+  }}
+  marginsByKey["obv"] = {{ top: 0.16, bottom: 0.14 }};
+}}
+if (chartsByKey["rs"]) {{
+  const cS = chartsByKey["rs"];
+  cS.priceScale("right").applyOptions({{ scaleMargins: {{ top: 0.16, bottom: 0.16 }} }});
+  const sRsM = cS.addLineSeries({{ color: "{rs_sma_col}", lineWidth: 1.4, priceLineVisible: false, lastValueVisible: true, crosshairMarkerVisible: false, priceFormat: {{ type: "price", precision: 4, minMove: 0.0001 }} }});
+  const sRs = cS.addLineSeries({{ color: "{rs_col}", lineWidth: 1.3, priceLineVisible: false, lastValueVisible: true, crosshairMarkerVisible: false, priceFormat: {{ type: "price", precision: 4, minMove: 0.0001 }} }});
+  sRsM.setData(rsSD);
+  sRs.setData(rsD);
+  seriesByKey["rs"] = [sRs, sRsM];
+  marginsByKey["rs"] = {{ top: 0.16, bottom: 0.16 }};
+}}
+
+// ---- Live Legends ----
+const stChip = document.getElementById("st-chip");
+const renderLegends = (i) => {{
+  const r = bars[i] || bars[bars.length - 1];
+  if (!r) return;
+  const s1c = r[5] !== null && r[4] > r[5] ? "{st_up_solid}" : "{st_dn_solid}";
+  const s3c = r[7] !== null && r[4] > r[7] ? "{st_up_solid}" : "{st_dn_solid}";
+  document.getElementById("leg-price").innerHTML =
+    '<span class="tf-chip">' + tfLbl + '</span>' +
+    '<span style="color:{txt_main};font-weight:800;">' + SYM_LBL + '</span>' +
+    '<span>O <b style="color:{txt_main}">' + fp(r[1]) + '</b> H <b style="color:{txt_main}">' + fp(r[2]) + '</b> L <b style="color:{txt_main}">' + fp(r[3]) + '</b> C <b style="color:{txt_main}">' + fp(r[4]) + '</b></span>' +
+    '<span>ST(3) <b style="color:' + s3c + '">' + fp(r[7]) + '</b> ST(1) <b style="color:' + s1c + '">' + fp(r[5]) + '</b></span>';
+  if (r[6] === -1 && r[8] === -1) {{
+    stChip.textContent = "BOTH ST BULL";
+    stChip.style.cssText = "background:rgba(22,163,74,0.14);color:{st_up_solid};border-color:rgba(22,163,74,0.4);";
+  }} else if (r[6] === 1 && r[8] === 1) {{
+    stChip.textContent = "BOTH ST BEAR";
+    stChip.style.cssText = "background:rgba(220,38,38,0.14);color:{st_dn_solid};border-color:rgba(220,38,38,0.4);";
+  }} else {{
+    stChip.textContent = "ST MIXED";
+    stChip.style.cssText = "background:rgba(100,116,139,0.15);color:{txt_mut};border-color:rgba(100,116,139,0.35);";
+  }}
+  if (document.getElementById("leg-rsi")) {{
+    document.getElementById("leg-rsi").innerHTML = '<span>RSI (21)</span><b style="color:{rsi_col}">' + fp(r[9]) + '</b>';
+  }}
+  if (document.getElementById("leg-obv")) {{
+    document.getElementById("leg-obv").innerHTML = '<span>OBV (SMA 50)</span>' +
+      (P.hv ? '<b style="color:{obv_col}">' + fk(r[10]) + '</b><b style="color:{obv_sma_col}">' + fk(r[11]) + '</b>' : '<span>N/A</span>');
+  }}
+  if (document.getElementById("leg-rs")) {{
+    document.getElementById("leg-rs").innerHTML = '<span>RS / NIFTY (50)</span><b style="color:{rs_col}">' + fp(r[12], 4) + '</b><b style="color:{rs_sma_col}">' + fp(r[13], 4) + '</b>';
+  }}
+}};
+renderLegends(bars.length - 1);
+
+// ---- Sync Time Scales & Vertical Crosshair Across ALL Panes ----
+let syncingRange = false, syncingXh = false, activePaneIdx = -1;
+const vxh = document.getElementById("tv-vxhair"), tPill = document.getElementById("tv-time-pill");
+allCharts.forEach((ch, ci) => {{
+  ch.timeScale().subscribeVisibleLogicalRangeChange(range => {{
+    if (syncingRange || !range) return;
+    syncingRange = true;
+    allCharts.forEach((other, oi) => {{ if (oi !== ci) other.timeScale().setVisibleLogicalRange(range); }});
+    syncingRange = false;
+    requestAnimationFrame(drawCloud);
+  }});
+}});
+["pointermove", "pointerup", "wheel"].forEach(ev => p1.addEventListener(ev, () => requestAnimationFrame(drawCloud), {{ passive: true }}));
+allEls.forEach((el, idx) => {{
+  el.addEventListener("pointerenter", () => {{ activePaneIdx = idx; }});
+  el.addEventListener("pointermove", () => {{ activePaneIdx = idx; }});
+}});
+document.getElementById("tv-shell").addEventListener("pointerleave", () => {{
+  activePaneIdx = -1;
+  vxh.style.display = "none";
+  tPill.style.display = "none";
+  allCharts.forEach(o => o.clearCrosshairPosition());
+  renderLegends(bars.length - 1);
+}});
+allCharts.forEach((ch, ci) => {{
+  ch.subscribeCrosshairMove(param => {{
+    if (syncingXh) return;
+    if (activePaneIdx !== -1 && activePaneIdx !== ci) return;
+    syncingXh = true;
+    allCharts.forEach((o, oi) => {{ if (oi !== ci) o.clearCrosshairPosition(); }});
+    if (!param || !param.time || !param.point) {{
+      vxh.style.display = "none";
+      tPill.style.display = "none";
+      renderLegends(bars.length - 1);
+    }} else {{
+      const i = tIdx.get(Number(param.time));
+      if (i !== undefined) renderLegends(i);
+      const axisW = c1.priceScale("right").width() || 70;
+      const plotW = Math.max(0, (p1.clientWidth || 860) - axisW);
+      if (param.point.x >= 0 && param.point.x <= plotW) {{
+        vxh.style.left = Math.round(param.point.x) + "px";
+        vxh.style.display = "block";
+        tPill.textContent = (i !== undefined && bars[i]) ? bars[i][0] : "";
+        tPill.style.left = Math.max(38, Math.min(plotW - 38, Math.round(param.point.x))) + "px";
+        tPill.style.display = tPill.textContent ? "block" : "none";
+      }} else {{
+        vxh.style.display = "none";
+        tPill.style.display = "none";
+      }}
+    }}
+    syncingXh = false;
+  }});
+}});
+
+// ---- Mouse-wheel zoom & drag on Right Price Scale (all panes!) ----
+const bindPriceScaleWheel = (chart, el, seriesList, defaultMargins, onRedraw) => {{
+  let pr = null;
+  const applyPr = (next) => {{
+    pr = next;
+    const fn = pr ? (() => ({{ priceRange: pr }})) : ((base) => base());
+    seriesList.forEach(s => {{ if (s) s.applyOptions({{ autoscaleInfoProvider: fn }}); }});
+    chart.priceScale("right").applyOptions({{
+      autoScale: true,
+      scaleMargins: pr ? {{ top: 0, bottom: 0 }} : defaultMargins,
+    }});
+    if (onRedraw) requestAnimationFrame(onRedraw);
+  }};
+  el.addEventListener("wheel", (e) => {{
+    const r = el.getBoundingClientRect();
+    const axisW = chart.priceScale("right").width() || 70;
+    if ((e.clientX - r.left) < (r.width - axisW)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const refS = seriesList.find(Boolean);
+    if (!refS) return;
+    const h = el.clientHeight || 100;
+    const pTop = refS.coordinateToPrice(0), pBot = refS.coordinateToPrice(h);
+    if (pTop === null || pBot === null || !isFinite(pTop) || !isFinite(pBot)) return;
+    const curMin = Math.min(pTop, pBot), curMax = Math.max(pTop, pBot), span = curMax - curMin;
+    if (!(span > 0)) return;
+    const yRel = Math.max(0, Math.min(1, (e.clientY - r.top) / h));
+    const anchor = curMax - yRel * span;
+    const factor = e.deltaY > 0 ? 1.14 : 0.87;
+    const newMin = anchor - (anchor - curMin) * factor;
+    const newMax = anchor + (curMax - anchor) * factor;
+    if (isFinite(newMin) && isFinite(newMax) && (newMax - newMin) > 1e-6) applyPr({{ minValue: newMin, maxValue: newMax }});
+  }}, {{ capture: true, passive: false }});
+  el.addEventListener("pointerdown", (e) => {{
+    const r = el.getBoundingClientRect();
+    const axisW = chart.priceScale("right").width() || 70;
+    if ((e.clientX - r.left) >= (r.width - axisW) && pr) {{
+      chart.priceScale("right").applyOptions({{ autoScale: false }});
+      seriesList.forEach(s => {{ if (s) s.applyOptions({{ autoscaleInfoProvider: (base) => base() }}); }});
+      pr = null;
+    }}
+  }}, {{ capture: true }});
+  el.addEventListener("dblclick", (e) => {{
+    const r = el.getBoundingClientRect();
+    const axisW = chart.priceScale("right").width() || 70;
+    if ((e.clientX - r.left) >= (r.width - axisW)) applyPr(null);
+  }}, {{ capture: true }});
+  return () => {{ if (pr !== null) applyPr(null); else chart.priceScale("right").applyOptions({{ autoScale: true, scaleMargins: defaultMargins }}); }};
+}};
+const resetPriceScales = PANE_KEYS.map(pk => bindPriceScaleWheel(chartsByKey[pk], elsByKey[pk], seriesByKey[pk], marginsByKey[pk], pk === "price" ? drawCloud : null));
+
+// Auto-fit latest 6 trading dates edge-to-edge on load & Fit button
+const getLast6DaysStart = () => {{
+  if (isDaily || !times.length) return 0;
+  const seen = new Set();
+  for (let i = times.length - 1; i >= 0; i--) {{
+    const d = new Date(times[i] * 1000);
+    const dk = d.getUTCFullYear() + "-" + d.getUTCMonth() + "-" + d.getUTCDate();
+    if (!seen.has(dk)) {{
+      if (seen.size === 6) return i + 1;
+      seen.add(dk);
+    }}
+  }}
+  return 0;
+}};
+const fitDefault = () => {{
+  syncingRange = true;
+  const rng = {{ from: getLast6DaysStart() - 0.5, to: bars.length + 2.0 }};
+  resetPriceScales.forEach(fn => fn());
+  allCharts.forEach(ch => ch.timeScale().setVisibleLogicalRange(rng));
+  syncingRange = false;
+  requestAnimationFrame(drawCloud);
+}};
+fitDefault();
+document.getElementById("fit-btn").onclick = (e) => {{ e.stopPropagation(); fitDefault(); }};
+
+// Double-click plot area opens TradingView (in.tradingview.com)
+const openTV = () => {{ const w = (() => {{ try {{ return window.parent || window; }} catch (e) {{ return window; }} }})(); w.open(URL_TV, "_blank", "noopener"); }};
+document.getElementById("wb-note").addEventListener("dblclick", e => {{ e.preventDefault(); openTV(); }});
+allEls.forEach((el, idx) => {{
+  const inAxis = (cx, cy) => {{
+    const r = el.getBoundingClientRect();
+    const axisW = c1.priceScale("right").width() || 60;
+    return ((cx - r.left) > (r.width - axisW)) || ((idx === allEls.length - 1) && ((cy - r.top) > (r.height - 26)));
+  }};
+  el.addEventListener("dblclick", e => {{
+    if (e.target && e.target.closest && e.target.closest("button")) return;
+    if (inAxis(e.clientX, e.clientY)) return;
+    openTV();
+  }});
+}});
+
+const resizeAll = () => {{
+  allCharts.forEach((ch, i) => {{
+    const el = allEls[i];
+    const minW = (el.clientWidth || window.innerWidth) <= 560 ? 54 : 70;
+    ch.applyOptions({{ width: Math.max(220, el.clientWidth), height: el.clientHeight, rightPriceScale: {{ minimumWidth: minW }} }});
+  }});
+  requestAnimationFrame(drawCloud);
+}};
+const fitFrame = () => {{
+  try {{
+    const fe = window.frameElement;
+    if (!fe) return;
+    const h = Math.ceil(document.body.getBoundingClientRect().height) + 6;
+    if (h > 200) fe.style.height = h + "px";
+  }} catch (e) {{}}
+}};
+window.addEventListener("resize", () => {{ resizeAll(); fitFrame(); }});
+if (typeof ResizeObserver !== "undefined") new ResizeObserver(() => {{ resizeAll(); fitFrame(); }}).observe(document.getElementById("tv-shell"));
+setTimeout(() => {{ resizeAll(); fitDefault(); fitFrame(); }}, 90);
+setTimeout(() => {{ resizeAll(); fitDefault(); fitFrame(); }}, 320);
+</script></body></html>"""
+    return html_doc, iframe_h
+
+
 with st.container(key="qt_tabs_refresh_bar"):
     if st.button(
         "🔄 Refresh",
         key="qt_hover_refresh_btn",
-        help="Refresh live LTP, candles & hover charts across Options, Spot, and HawkEye.",
+        help="Refresh live LTP, candles & hover charts across Options, Spot, HawkEye, and Chart.",
     ):
         st.session_state.pop("_hc_cache", None)
+        st.session_state.pop("_wb_cache", None)
         st.session_state.pop("_vt_htf_metrics_cache", None)
         st.session_state.pop("_vt_htf_cache", None)
         st.session_state["force_refresh_qt"] = True
         st.rerun()
 
-tab_fo, tab_eq, tab_he = st.tabs(
-    ["⚡ Options", "📈 Spot", "🦅 HawkEye"],
+tab_fo, tab_eq, tab_he, tab_ch = st.tabs(
+    ["⚡ Options", "📈 Spot", "🦅 HawkEye", "📊 Chart"],
     key="main_section_tabs",
     on_change="rerun",
 )
@@ -5031,7 +5560,8 @@ _active_tab = st.session_state.get("main_section_tabs") or "⚡ Options"
 is_options_tab = _active_tab == "⚡ Options"
 is_eq_tab = _active_tab == "📈 Spot"
 is_he_tab = _active_tab == "🦅 HawkEye"
-_active_seg = "fo" if is_options_tab else ("eq" if is_eq_tab else "he")
+is_ch_tab = _active_tab == "📊 Chart"
+_active_seg = "fo" if is_options_tab else ("eq" if is_eq_tab else ("he" if is_he_tab else "ch"))
 sf = render_filter_sidebar(show_options_controls=(is_options_tab or is_he_tab), active_segment=_active_seg)
 
 # If user just changed TF / BO period / Back Days in sidebar, refresh benchmark immediately
@@ -5631,3 +6161,179 @@ with tab_he:
                 _render_hawkeye_table(combined, cur_sf, df_bench_live, fo_c_map, sp_c_map)
 
             render_hawkeye_tab()
+
+# =====================================================================
+# TAB 4: 📊 Interactive Chart Workbench (MomentumDesk Lightweight Charts)
+# =====================================================================
+with tab_ch:
+    if not is_ch_tab:
+        st.caption("Open the **📊 Chart** tab for the interactive 4-pane TradingView Lightweight Charts workbench.")
+    else:
+        cur_sf_ch = dict(st.session_state.get("qt_filters", dict(DEFAULT_FILTERS)))
+        sp_c_ch = st.session_state.get("_candles_stocks", {}) or {}
+        idx_c_ch = st.session_state.get("_candles_indices", {}) or {}
+        fo_c_ch = st.session_state.get("_fo_candles", {}) or {}
+        scan_tf_ch = str(cur_sf_ch.get("scan_tf", "5"))
+        htf_tf_ch = str(cur_sf_ch.get("htf_tf", "15"))
+
+        # Collect all available instruments from loaded caches (plus NIFTY benchmark)
+        _wb_entries: Dict[str, Tuple[str, pd.DataFrame, str]] = {}
+        if df_bench_scan is not None and not df_bench_scan.empty:
+            _wb_entries["NIFTY (Benchmark)"] = ("NSE:NIFTY", df_bench_scan, "idx")
+        for s_k, df_v in sorted(idx_c_ch.items()):
+            if df_v is not None and not df_v.empty:
+                _wb_entries[f"{s_k} (Index)"] = (f"NSE:{s_k}", df_v, "idx")
+        for s_k, df_v in sorted(sp_c_ch.items()):
+            if df_v is not None and not df_v.empty:
+                _wb_entries[s_k] = (f"NSE:{s_k}", df_v, "spot")
+        # Map F&O candle keys to friendly option labels if F&O bhavcopy is available
+        _fo_label_map: Dict[str, str] = {}
+        if os.path.exists(FILES["FO_Bhavcopy"]) and not fo_json_df.empty:
+            try:
+                _df_fo_wb, _, _ = process_fo_bhavcopy(
+                    FILES["FO_Bhavcopy"], fo_json_df,
+                    target_expiry_index=target_expiry_idx,
+                    strike_bhav_file=FILES["Strike_Selection"] if os.path.exists(FILES["Strike_Selection"]) else None,
+                    prev_bhav_file=None,
+                    bo_mode=cur_sf_ch["bo_period"],
+                )
+                kf_wb = _key_field(api_provider)
+                for _fr in _df_fo_wb.to_dict("records"):
+                    fk = str(_fr.get(kf_wb, "") or "")
+                    if fk:
+                        _fo_label_map[fk] = str(_fr.get("Tradingview Scrip", "") or "").rstrip(",") or f"{_fr.get('Symbol','')} {_fr.get('StrikePrice','')} {_fr.get('OptionType','')}"
+            except Exception:
+                pass
+        for f_k, df_v in sorted(fo_c_ch.items()):
+            if df_v is not None and not df_v.empty:
+                f_lbl = _fo_label_map.get(f_k, f_k)
+                _wb_entries[f"{f_lbl} (F&O)"] = (f_lbl, df_v, "fo")
+
+        # Fallback: also allow loading directly from disk cache if user opened Chart tab first!
+        if not _wb_entries:
+            _disk_dir = os.path.join("data", "candle_cache", api_provider.lower(), scan_tf_ch)
+            if os.path.isdir(_disk_dir):
+                for _fn in sorted(os.listdir(_disk_dir))[:80]:
+                    if not _fn.endswith(".pkl"):
+                        continue
+                    _clean_k = _fn[:-4]
+                    try:
+                        import pickle as _pkl
+                        with open(os.path.join(_disk_dir, _fn), "rb") as _pf:
+                            _obj = _pkl.load(_pf)
+                        _ddf = _obj.get("df") if isinstance(_obj, dict) else None
+                        if _ddf is not None and not _ddf.empty:
+                            _disp_l = _clean_k.replace("NSE_EQ_", "").replace("NSE_INDEX_", "").replace("_", " ")
+                            _wb_entries[_disp_l] = (f"NSE:{_disp_l}", _ddf, "spot")
+                    except Exception:
+                        pass
+
+        if not _wb_entries:
+            st.info("Open **Options**, **Spot**, or **HawkEye** first to load candles — then switch to **📊 Chart** for the interactive 4-pane TradingView chart workbench.")
+        else:
+            all_lbls = list(_wb_entries.keys())
+            wb_q = str(cur_sf_ch.get("search", "") or "").strip().upper()
+            if wb_q:
+                filt_lbls = [l for l in all_lbls if wb_q in l.upper()]
+                if filt_lbls:
+                    all_lbls = filt_lbls
+
+            wp1, wp2, wp3 = st.columns([2.2, 1.3, 1.2], vertical_alignment="center")
+            pick_lbl = wp1.selectbox("Instrument", all_lbls, index=0, key="qt_wb_pick")
+            _tf_choices = [scan_tf_ch] + ([htf_tf_ch] if htf_tf_ch != scan_tf_ch else [])
+            _wb_tf_sel = wp2.radio(
+                "Timeframe",
+                options=_tf_choices,
+                horizontal=True,
+                format_func=lambda x: f"{x}m" if str(x).isdigit() else str(x),
+                key="qt_wb_tf_sel",
+            )
+            wb_cloud = wp3.checkbox(
+                "ST Fill Cloud",
+                value=bool(cur_sf_ch.get("hc_show_cloud", False)),
+                key="qt_wb_cloud_chk",
+            )
+
+            tv_sym_raw, df_src_wb, wb_kind = _wb_entries[pick_lbl]
+            _can_res_wb = (
+                scan_tf_ch != "D" and _wb_tf_sel != "D"
+                and int(_wb_tf_sel) >= int(scan_tf_ch) and (int(_wb_tf_sel) % int(scan_tf_ch) == 0)
+            )
+            if _wb_tf_sel == scan_tf_ch:
+                df_plot_wb = df_src_wb
+                df_b_wb = df_bench_scan
+            elif _can_res_wb:
+                df_plot_wb = fast_resample_ohlcv(df_src_wb, _wb_tf_sel)
+                df_b_wb = fast_resample_ohlcv(df_bench_scan, _wb_tf_sel) if (df_bench_scan is not None and not df_bench_scan.empty) else None
+            else:
+                df_plot_wb = df_src_wb
+                df_b_wb = df_bench_scan
+
+            _wb_cache = st.session_state.setdefault("_wb_cache", {})
+            if len(_wb_cache) > 60:
+                _wb_cache.clear()
+            _wb_sig = (
+                pick_lbl, _wb_tf_sel, len(df_plot_wb),
+                int(df_plot_wb["timestamp"].iloc[-1].timestamp()),
+                round(float(df_plot_wb["close"].iloc[-1]), 2),
+                int(df_b_wb["timestamp"].iloc[-1].timestamp()) if (df_b_wb is not None and not df_b_wb.empty) else 0,
+            )
+            if _wb_sig in _wb_cache:
+                wb_payload = _wb_cache[_wb_sig]
+            else:
+                _b_ts = _ts_to_epoch_ns(df_b_wb["timestamp"]) if (df_b_wb is not None and not df_b_wb.empty) else None
+                _b_cl = df_b_wb["close"].to_numpy(dtype=float) if (df_b_wb is not None and not df_b_wb.empty) else None
+                wb_payload = build_workbench_chart_data(df_plot_wb, _b_ts, _b_cl, tf_label=_wb_tf_sel, max_bars=320)
+                _wb_cache[_wb_sig] = wb_payload
+
+            tv_url_wb = f"https://in.tradingview.com/chart/?symbol={tv_sym_raw}&interval={_wb_tf_sel}"
+            wc_col, ws_col = st.columns([3.0, 1.0], gap="medium")
+            with wc_col:
+                wb_html, wb_h = _build_qt_lwc_html(
+                    sym_label=pick_lbl.replace(" (Index)", "").replace(" (Benchmark)", "").replace(" (F&O)", ""),
+                    payload=wb_payload,
+                    tv_url=tv_url_wb,
+                    show_cloud=wb_cloud,
+                    show_rsi=bool(cur_sf_ch.get("hc_show_rsi", True)),
+                    show_obv=bool(cur_sf_ch.get("hc_show_obv", True)),
+                    show_rs=bool(cur_sf_ch.get("hc_show_rs", True)),
+                    show_price_line=bool(cur_sf_ch.get("hc_show_price_line", True)),
+                    dark=(THEME_MODE == "dark"),
+                )
+                st.iframe(wb_html, width="stretch", height=wb_h)
+
+            with ws_col:
+                if wb_payload:
+                    _t = THEME
+                    _st_s = wb_payload["st_state"]
+                    _st_lbl = "BOTH BULL ▲" if _st_s == 1 else ("BOTH BEAR ▼" if _st_s == -1 else "MIXED —")
+                    _st_bg = _t["green_bg"] if _st_s == 1 else (_t["red_bg"] if _st_s == -1 else _t["gray_bg"])
+                    _st_fg = _t["kpi_green"] if _st_s == 1 else (_t["kpi_red"] if _st_s == -1 else _t["muted"])
+                    _pct = wb_payload["pct_chg"]
+                    _pct_fg = _t["kpi_green"] if _pct >= 0 else _t["kpi_red"]
+                    _d3 = wb_payload["st3_diff_pct"]
+                    _d1 = wb_payload["st1_diff_pct"]
+                    _r = wb_payload["rsi"]
+                    _r_fg = _t["kpi_green"] if _r > 50 else _t["kpi_red"]
+                    _o_fg = _t["kpi_green"] if wb_payload["obv_bull"] else _t["kpi_red"]
+                    _rs_fg = _t["kpi_green"] if wb_payload["rs_bull"] else _t["kpi_red"]
+                    _d3_s = f"{_d3:+.2f}%" if _d3 is not None else "—"
+                    _d1_s = f"{_d1:+.2f}%" if _d1 is not None else "—"
+                    _d3_fg = (_t["kpi_green"] if _d3 >= 0 else _t["kpi_red"]) if _d3 is not None else _t["muted"]
+                    _d1_fg = (_t["kpi_green"] if _d1 >= 0 else _t["kpi_red"]) if _d1 is not None else _t["muted"]
+                    st.markdown(
+                        f'<div style="border:1px solid {_t["border"]};border-radius:10px;background:{_t["surface"]};padding:12px 14px;font-size:12.5px;line-height:1.55;">'
+                        f'<div style="font-size:13.5px;font-weight:800;margin-bottom:4px;">{html_lib.escape(tv_sym_raw)}</div>'
+                        f'<div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:8px;">'
+                        f'<span style="font-size:18px;font-weight:800;">₹{wb_payload["last_c"]:,.2f}</span>'
+                        f'<span style="font-weight:800;color:{_pct_fg};">{_pct:+.2f}%</span></div>'
+                        f'<div style="text-align:center;font-weight:800;font-size:11.5px;padding:4px 8px;border-radius:6px;background:{_st_bg};color:{_st_fg};margin-bottom:10px;">{_st_lbl}</div>'
+                        f'<div style="display:flex;justify-content:space-between;border-top:1px solid {_t["border"]};padding:4px 0;"><span>ST (10,3)</span><b>{wb_payload["s3"] if wb_payload["s3"] is not None else "—"} <span style="color:{_d3_fg};">({_d3_s})</span></b></div>'
+                        f'<div style="display:flex;justify-content:space-between;border-top:1px solid {_t["border"]};padding:4px 0;"><span>ST (10,1)</span><b>{wb_payload["s1"] if wb_payload["s1"] is not None else "—"} <span style="color:{_d1_fg};">({_d1_s})</span></b></div>'
+                        f'<div style="display:flex;justify-content:space-between;border-top:1px solid {_t["border"]};padding:4px 0;"><span>RSI (21)</span><b style="color:{_r_fg};">{_r:.2f}</b></div>'
+                        f'<div style="display:flex;justify-content:space-between;border-top:1px solid {_t["border"]};padding:4px 0;"><span>OBV (50)</span><b style="color:{_o_fg};">{wb_payload["obv_t"]}</b></div>'
+                        f'<div style="display:flex;justify-content:space-between;border-top:1px solid {_t["border"]};padding:4px 0;"><span>RS / NIFTY</span><b style="color:{_rs_fg};">{wb_payload["rs"]:.4f}</b></div>'
+                        f'<a href="{tv_url_wb}" target="_blank" rel="noopener noreferrer" style="display:block;text-align:center;margin-top:10px;padding:6px 10px;border-radius:7px;background:#2563eb;color:#ffffff;font-weight:700;text-decoration:none;font-size:12px;">Open in TradingView ↗</a>'
+                        f'</div>',
+                        unsafe_allow_html=True,
+                    )
